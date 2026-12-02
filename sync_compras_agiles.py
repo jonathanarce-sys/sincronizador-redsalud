@@ -13,6 +13,7 @@ from google.oauth2.service_account import Credentials
 # ==========================================
 SPREADSHEET_ID_REGISTRO = "1fzB-ErFxBBedIiDh5V5ZrqcA5qIm2ApV4nlzrTCSmmA"
 NOMBRE_HOJA_CA = "Detalle compras ágiles"
+LOTE_GUARDADO_SHEETS = 50  # Guarda en Google Sheets cada 50 filas procesadas
 
 MP_TICKET = next(
     (os.environ[k].strip() for k in [
@@ -67,6 +68,8 @@ ESTADOS_MP_MAP = {
     "18": "Revocada",
     "19": "Suspendida",
 }
+
+SESSION = requests.Session()
 
 # ==========================================
 # 2. UTILIDADES DE AUTENTICACIÓN Y NORMALIZACIÓN
@@ -123,26 +126,24 @@ def parsear_monto(val):
     return int(limpio) if limpio else 0
 
 # ==========================================
-# 3. CONSULTA A MERCADO PÚBLICO Y LICITALAB
+# 3. CONSULTA RÁPIDA A MERCADO PÚBLICO Y LICITALAB
 # ==========================================
 def consultar_mercado_publico(codigo):
     if not MP_TICKET:
         return None
     url = "https://api.mercadopublico.cl/servicios/v1/publico/licitaciones.json"
     params = {"codigo": codigo, "ticket": MP_TICKET}
-    for intento in range(3):
+    for intento in range(2):
         try:
-            resp = requests.get(url, params=params, timeout=20)
+            resp = SESSION.get(url, params=params, timeout=8)
             if resp.status_code == 200:
                 data = resp.json()
                 listado = data.get("Listado") or []
-                if listado:
-                    return listado[0]
-                return None
+                return listado[0] if listado else None
             if resp.status_code in (429, 500, 502, 503):
-                time.sleep(2 * (intento + 1))
+                time.sleep(1.5)
         except Exception:
-            time.sleep(1.5)
+            time.sleep(0.5)
     return None
 
 def consultar_licitalab(codigo):
@@ -153,29 +154,25 @@ def consultar_licitalab(codigo):
         "x-api-key": LICITALAB_TOKEN,
         "Accept": "application/json",
     }
-    for url_cand, params in [
-        (LICITALAB_URL, {"codigo": codigo}),
-        (f"{LICITALAB_URL.rstrip('/')}/{codigo}", None),
-    ]:
-        try:
-            resp = requests.get(url_cand, headers=headers, params=params, timeout=20)
-            if resp.status_code == 200:
-                payload = resp.json()
-                if isinstance(payload, dict):
-                    if "data" in payload:
-                        d = payload["data"]
-                        if isinstance(d, list) and d:
-                            return d[0]
-                        if isinstance(d, dict):
-                            return d
-                    if "results" in payload and payload["results"]:
-                        return payload["results"][0]
-                    if payload.get("codigo") or payload.get("estado"):
-                        return payload
-                elif isinstance(payload, list) and payload:
-                    return payload[0]
-        except Exception:
-            continue
+    try:
+        resp = SESSION.get(LICITALAB_URL, headers=headers, params={"codigo": codigo}, timeout=6)
+        if resp.status_code == 200:
+            payload = resp.json()
+            if isinstance(payload, dict):
+                if "data" in payload:
+                    d = payload["data"]
+                    if isinstance(d, list) and d:
+                        return d[0]
+                    if isinstance(d, dict):
+                        return d
+                if "results" in payload and payload["results"]:
+                    return payload["results"][0]
+                if payload.get("codigo") or payload.get("estado"):
+                    return payload
+            elif isinstance(payload, list) and payload:
+                return payload[0]
+    except Exception:
+        pass
     return None
 
 def consolidar_respuesta_apis(codigo, mp_data, ll_data, estado_clinica_actual):
@@ -300,7 +297,7 @@ def consolidar_respuesta_apis(codigo, mp_data, ll_data, estado_clinica_actual):
     }
 
 # ==========================================
-# 4. ORQUESTADOR DE ACTUALIZACIÓN EN SHEETS
+# 4. ORQUESTADOR CON GUARDADO INCREMENTAL
 # ==========================================
 def actualizar_compras_agiles():
     print("=== INICIANDO ACTUALIZACIÓN DE COMPRAS ÁGILES (MP + LICITALAB) ===", flush=True)
@@ -355,8 +352,7 @@ def actualizar_compras_agiles():
         if k in mapa_col:
             indices_destino[col_name] = mapa_col[k]
 
-    celdas_actualizar = []
-    procesadas = 0
+    pendientes = []
     omitidas_cerradas = 0
 
     for r_idx in range(1, len(datos)):
@@ -379,34 +375,46 @@ def actualizar_compras_agiles():
         )
         if ya_cerrada_completa:
             omitidas_cerradas += 1
-            continue
+        else:
+            pendientes.append((r_idx, fila, codigo))
 
+    total_pendientes = len(pendientes)
+    print(f"Total filas en hoja: {len(datos) - 1} | Pendientes a consultar: {total_pendientes} | Ya cerradas omitidas: {omitidas_cerradas}", flush=True)
+
+    celdas_lote = []
+    total_celdas_guardadas = 0
+    procesadas = 0
+
+    for idx_p, (r_idx, fila, codigo) in enumerate(pendientes, start=1):
         idx_est_cli = indices_destino.get("Estado clínica")
         est_cli_actual = str(fila[idx_est_cli]).strip() if (idx_est_cli is not None and idx_est_cli < len(fila)) else ""
 
         mp_data = consultar_mercado_publico(codigo)
         ll_data = consultar_licitalab(codigo)
 
-        if not mp_data and not ll_data:
-            continue
+        if mp_data or ll_data:
+            valores_nuevos = consolidar_respuesta_apis(codigo, mp_data, ll_data, est_cli_actual)
+            fila_excel = r_idx + 1
 
-        valores_nuevos = consolidar_respuesta_apis(codigo, mp_data, ll_data, est_cli_actual)
-        fila_excel = r_idx + 1
-
-        for col_name, col_idx in indices_destino.items():
-            nuevo_val = valores_nuevos.get(col_name, "")
-            val_anterior = str(fila[col_idx]).strip() if col_idx < len(fila) else ""
-            if str(nuevo_val).strip() != val_anterior and str(nuevo_val).strip() != "":
-                celdas_actualizar.append(gspread.Cell(fila_excel, col_idx + 1, nuevo_val))
+            for col_name, col_idx in indices_destino.items():
+                nuevo_val = valores_nuevos.get(col_name, "")
+                val_anterior = str(fila[col_idx]).strip() if col_idx < len(fila) else ""
+                if str(nuevo_val).strip() != val_anterior and str(nuevo_val).strip() != "":
+                    celdas_lote.append(gspread.Cell(fila_excel, col_idx + 1, nuevo_val))
 
         procesadas += 1
-        time.sleep(0.35)
 
-    if celdas_actualizar:
-        ws.update_cells(celdas_actualizar, value_input_option="USER_ENTERED")
-        print(f"=== ACTUALIZACIÓN COMPLETADA: {procesadas} evaluadas | {len(celdas_actualizar)} celdas actualizadas | {omitidas_cerradas} cerradas omitidas ===", flush=True)
-    else:
-        print(f"=== SIN CAMBIOS: {procesadas} compras ágiles evaluadas, {omitidas_cerradas} ya cerradas ===", flush=True)
+        # Log y guardado incremental cada 50 filas
+        if idx_p % LOTE_GUARDADO_SHEETS == 0 or idx_p == total_pendientes:
+            if celdas_lote:
+                ws.update_cells(celdas_lote, value_input_option="USER_ENTERED")
+                total_celdas_guardadas += len(celdas_lote)
+                celdas_lote = []
+            print(f"  [Progreso] {idx_p}/{total_pendientes} evaluadas | Celdas escritas acumuladas: {total_celdas_guardadas}", flush=True)
+
+        time.sleep(0.2)
+
+    print(f"=== ACTUALIZACIÓN COMPLETADA: {procesadas} evaluadas | {total_celdas_guardadas} celdas actualizadas | {omitidas_cerradas} cerradas omitidas ===", flush=True)
 
 if __name__ == "__main__":
     actualizar_compras_agiles()
