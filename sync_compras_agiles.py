@@ -10,23 +10,44 @@ import gspread
 from google.oauth2.service_account import Credentials
 
 # ==========================================
-# 1. CONFIGURACIÓN GENERAL
+# 1. CONFIGURACIÓN GENERAL Y TOKENS MULTI-WORKSPACE
 # ==========================================
 SPREADSHEET_ID_REGISTRO = "1fzB-ErFxBBedIiDh5V5ZrqcA5qIm2ApV4nlzrTCSmmA"
 NOMBRE_HOJA_CA = "Detalle compras ágiles"
 LOTE_GUARDADO_SHEETS = 250
 
-LICITALAB_TOKEN = (
-    os.environ.get("LICITALAB_TOKEN")
-    or os.environ.get("LICITALAB_API_KEY")
-    or os.environ.get("TOKEN_LICITALAB")
-    or ""
-).strip()
-
 LICITALAB_API_URL = os.environ.get(
     "LICITALAB_API_URL",
     "https://biapi.licitalab.cl/bi/v2/opportunities"
 ).strip()
+
+def obtener_tokens_licitalab():
+    """
+    Recolecta todos los tokens configurados en el entorno:
+    - LICITALAB_TOKEN / LICITALAB_API_KEY
+    - LICITALAB_TOKENS (separados por coma o salto de línea)
+    - Cualquier variable que comience con LICITALAB_TOKEN_ (ej. LICITALAB_TOKEN_AVANSALUD)
+    """
+    tokens = []
+    for k in ("LICITALAB_TOKEN", "LICITALAB_API_KEY", "TOKEN_LICITALAB"):
+        v = os.environ.get(k, "").strip()
+        if v and v not in tokens:
+            tokens.append(v)
+
+    multi = os.environ.get("LICITALAB_TOKENS", "").strip()
+    if multi:
+        for t in re.split(r"[,;\n\r]+", multi):
+            t = t.strip()
+            if t and t not in tokens:
+                tokens.append(t)
+
+    for k, v in os.environ.items():
+        if k.startswith("LICITALAB_TOKEN_") and v.strip():
+            t = v.strip()
+            if t not in tokens:
+                tokens.append(t)
+
+    return tokens
 
 RUTS_BASE_REDSALUD = {
     "99533790", "96543000", "99568700", "96542000", "96537000",
@@ -51,6 +72,15 @@ CATALOGO_SOCIEDADES_RS = {
     "96856000": "RS Santiago",
     "96942400": "RS Santiago",
 }
+
+PATRON_HOLDING_REDSALUD = re.compile(
+    r"\bRED\s*SALUD\b|MEGASALUD|INVERSALUD|AVANSALUD|TABANCURA|BICENTENARIO|"
+    r"SALUD\s*INTEGRAL|ONCORED|SANATORIO\s*ALEMAN|UNIVERSIDAD\s*MAYOR|"
+    r"CLINICA\s*IQUIQUE|CLINICA\s*MAGALLANES|CLINICA\s*VALPARAISO|"
+    r"ESPECIALIDADES\s*MEDICAS\s*VALPARAISO|ESPECIALIDADES\s*MEDICAS\s*INTEGRALES|"
+    r"CLINICA\s*REGIONAL\s*DEL\s*ELQUI|ESPECIALIDADES\s*MEDICAS\s*DEL\s*ELQUI",
+    re.IGNORECASE
+)
 
 SESSION = requests.Session()
 
@@ -107,10 +137,7 @@ def es_redsalud(rut_str, nombre_str=""):
     if base in RUTS_BASE_REDSALUD:
         return True
     u = norm_txt(nombre_str)
-    return bool(re.search(
-        r"\bRED\s*SALUD\b|MEGASALUD|INVERSALUD|ESPECIALIDADES\s*MEDICAS\s*VALPARAISO|CLINICA\s*REGIONAL\s*DEL\s*ELQUI",
-        u
-    ))
+    return bool(PATRON_HOLDING_REDSALUD.search(u))
 
 def parsear_monto(val):
     if val is None or val == "":
@@ -120,86 +147,135 @@ def parsear_monto(val):
     limpio = re.sub(r"[^\d]", "", str(val))
     return int(limpio) if limpio else 0
 
-# ==========================================
-# 3. DESCARGA PAGINADA Y CONSULTA LICITALAB BI
-# ==========================================
-def obtener_headers_licitalab():
-    return {
-        "x-api-key": LICITALAB_TOKEN,
-        "Accept": "application/json",
-        "User-Agent": "RedSalud-Sync/1.0"
-    }
+def puntaje_gestion_item(it):
+    """
+    Calcula qué tan completa es la gestión de un registro en LicitaLAB
+    para priorizar el workspace que sí gestionó la compra ágil.
+    """
+    score = 0
+    if str(it.get("COMMENTS") or "").strip():
+        score += 10
+    if str(it.get("MANAGED_STATUS_NAME") or it.get("MANAGED_STATUS") or "").strip():
+        score += 6
+    if str(it.get("TRANSLATED_TAGS") or "").strip():
+        score += 4
+    if es_bool_true(it.get("IS_DISCARDED")):
+        score += 4
+    if str(it.get("ACTUAL_APPLICATION_DATE") or "").strip():
+        score += 5
+    if str(it.get("AWARDED_PROVIDERS") or "").strip():
+        score += 5
+    if es_bool_true(it.get("IS_FOLLOWED")):
+        score += 2
+    if es_bool_true(it.get("IS_READ")):
+        score += 1
+    return score
 
-def descargar_indice_completo_licitalab():
+# ==========================================
+# 3. DESCARGA MULTI-WORKSPACE DE LICITALAB BI
+# ==========================================
+def descargar_indice_multi_workspace(tokens):
     indice = {}
-    headers = obtener_headers_licitalab()
-    fecha_desde = (datetime.now() - timedelta(days=240)).strftime("%Y-%m-%dT00:00:00Z")
+    workspaces_detectados = set()
+    fecha_desde = (datetime.now() - timedelta(days=120)).strftime("%Y-%m-%dT00:00:00Z")
 
-    page = 1
-    while page <= 30:
-        try:
-            resp = SESSION.get(
-                LICITALAB_API_URL,
-                headers=headers,
-                params={"since": fecha_desde, "page": page, "limit": 1000},
-                timeout=45
-            )
-            if resp.status_code != 200:
-                print(f"  [Página {page}] HTTP {resp.status_code}", flush=True)
-                break
+    for t_idx, token in enumerate(tokens, start=1):
+        headers = {
+            "x-api-key": token,
+            "Accept": "application/json",
+            "User-Agent": "RedSalud-Sync/1.0"
+        }
+        print(f"Consultando Token #{t_idx} en LicitaLAB BI (desde {fecha_desde[:10]})...", flush=True)
 
-            data = resp.json()
-            items = data if isinstance(data, list) else (
-                data.get("data") or data.get("opportunities") or data.get("items") or []
-            )
-            if not items:
-                break
+        page = 1
+        while page <= 25:
+            try:
+                resp = SESSION.get(
+                    LICITALAB_API_URL,
+                    headers=headers,
+                    params={"since": fecha_desde, "page": page, "limit": 1000},
+                    timeout=45
+                )
+                if resp.status_code != 200:
+                    print(f"  [Token #{t_idx} | Pág {page}] HTTP {resp.status_code}", flush=True)
+                    break
 
-            nuevos_en_pagina = 0
-            for it in items:
-                if isinstance(it, dict):
-                    cod = limpiar_codigo(it.get("OPPORTUNITY_CODE") or it.get("code") or "")
-                    if cod:
-                        if cod not in indice:
-                            nuevos_en_pagina += 1
-                        indice[cod] = it
-
-            print(f"  [Página {page}] {len(items)} recibidos | Nuevos: {nuevos_en_pagina} | Total índice: {len(indice)}", flush=True)
-
-            if nuevos_en_pagina == 0 or len(items) < 1000:
-                break
-
-            page += 1
-            time.sleep(0.25)
-        except Exception as e:
-            print(f"  [AVISO Página {page}] {repr(e)}", flush=True)
-            break
-
-    return indice
-
-def consultar_codigo_puntual_licitalab(codigo):
-    headers = obtener_headers_licitalab()
-    for param_key in ("code", "search"):
-        try:
-            resp = SESSION.get(
-                LICITALAB_API_URL,
-                headers=headers,
-                params={param_key: codigo},
-                timeout=8
-            )
-            if resp.status_code == 200:
                 data = resp.json()
                 items = data if isinstance(data, list) else (
                     data.get("data") or data.get("opportunities") or data.get("items") or []
                 )
+                if not items:
+                    break
+
+                nuevos_en_pag = 0
+                actualizados_gestion = 0
                 for it in items:
-                    if isinstance(it, dict):
-                        c = limpiar_codigo(it.get("OPPORTUNITY_CODE") or it.get("code") or "")
-                        if c == codigo:
-                            return it
-        except Exception:
-            continue
-    return None
+                    if not isinstance(it, dict):
+                        continue
+                    ws_name = str(it.get("WORKSPACE_TITLE") or "").strip()
+                    if ws_name:
+                        workspaces_detectados.add(ws_name)
+
+                    cod = limpiar_codigo(it.get("OPPORTUNITY_CODE") or it.get("code") or "")
+                    if not cod:
+                        continue
+
+                    prev = indice.get(cod)
+                    if not prev:
+                        indice[cod] = it
+                        nuevos_en_pag += 1
+                    elif puntaje_gestion_item(it) > puntaje_gestion_item(prev):
+                        indice[cod] = it
+                        actualizados_gestion += 1
+
+                print(
+                    f"  [Token #{t_idx} | Pág {page}] {len(items)} recibidos | "
+                    f"Nuevos: {nuevos_en_pag} | Mejorados con gestión: {actualizados_gestion} | Total: {len(indice)}",
+                    flush=True
+                )
+
+                if (nuevos_en_pag == 0 and actualizados_gestion == 0) or len(items) < 1000:
+                    break
+
+                page += 1
+                time.sleep(0.25)
+            except Exception as e:
+                print(f"  [AVISO Token #{t_idx} Pág {page}] {repr(e)}", flush=True)
+                break
+
+    print(f"Workspaces detectados en la descarga: {sorted(workspaces_detectados)}", flush=True)
+    return indice
+
+def consultar_codigo_puntual_tokens(codigo, tokens):
+    mejor_item = None
+    for token in tokens:
+        headers = {
+            "x-api-key": token,
+            "Accept": "application/json",
+            "User-Agent": "RedSalud-Sync/1.0"
+        }
+        for param_key in ("code", "search"):
+            try:
+                resp = SESSION.get(
+                    LICITALAB_API_URL,
+                    headers=headers,
+                    params={param_key: codigo},
+                    timeout=8
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    items = data if isinstance(data, list) else (
+                        data.get("data") or data.get("opportunities") or data.get("items") or []
+                    )
+                    for it in items:
+                        if isinstance(it, dict):
+                            c = limpiar_codigo(it.get("OPPORTUNITY_CODE") or it.get("code") or "")
+                            if c == codigo:
+                                if not mejor_item or puntaje_gestion_item(it) > puntaje_gestion_item(mejor_item):
+                                    mejor_item = it
+            except Exception:
+                continue
+    return mejor_item
 
 # ==========================================
 # 4. MAPEO EXACTO DE CAMPOS DE LICITALAB BI
@@ -214,7 +290,6 @@ def extraer_campos_licitalab(item, estado_clinica_actual):
     if monto_adj == 0 and norm_txt(estado_ca) == "ADJUDICADA":
         monto_adj = parsear_monto(item.get("APPLIED_AMOUNT"))
 
-    # Estado interno de gestión en LicitaLAB
     managed_name = str(item.get("MANAGED_STATUS_NAME") or "").strip()
     managed_code = str(item.get("MANAGED_STATUS") or "").strip()
     is_discarded = es_bool_true(item.get("IS_DISCARDED"))
@@ -237,7 +312,6 @@ def extraer_campos_licitalab(item, estado_clinica_actual):
     else:
         estado_ll = "Sin gestionar"
 
-    # Comentarios y motivo
     comentario_ll = str(item.get("COMMENTS") or "").strip()
     tags_raw = item.get("TRANSLATED_TAGS")
     if isinstance(tags_raw, list):
@@ -311,9 +385,11 @@ def extraer_campos_licitalab(item, estado_clinica_actual):
 # 5. ORQUESTADOR DE ACTUALIZACIÓN EN SHEETS
 # ==========================================
 def actualizar_compras_agiles():
-    print("=== INICIANDO ACTUALIZACIÓN DE COMPRAS ÁGILES (100% LICITALAB BI) ===", flush=True)
-    if not LICITALAB_TOKEN:
-        raise ValueError("Falta LICITALAB_TOKEN en las variables de entorno.")
+    print("=== INICIANDO ACTUALIZACIÓN DE COMPRAS ÁGILES (LICITALAB MULTI-WORKSPACE) ===", flush=True)
+    tokens = obtener_tokens_licitalab()
+    if not tokens:
+        raise ValueError("No se encontraron tokens de LicitaLAB en el entorno.")
+    print(f"Total de tokens de LicitaLAB cargados: {len(tokens)}", flush=True)
 
     client = obtener_cliente_gspread()
     ss = client.open_by_key(SPREADSHEET_ID_REGISTRO)
@@ -356,23 +432,8 @@ def actualizar_compras_agiles():
         "Comentario licitalab",
     ]
     indices_destino = {c: mapa_col[norm_txt(c)] for c in columnas_objetivo if norm_txt(c) in mapa_col}
-    print(f"Columnas destino mapeadas ({len(indices_destino)}): {list(indices_destino.keys())}", flush=True)
 
-    # 1. Descarga paginada completa desde LicitaLAB
-    indice_ll = descargar_indice_completo_licitalab()
-
-    # Diagnóstico puntual de códigos mencionados
-    for cod_test in ("4060-35-COT26", "1499-701-COT26"):
-        it_t = indice_ll.get(cod_test) or consultar_codigo_puntual_licitalab(cod_test)
-        if it_t:
-            print(
-                f"  [DEBUG {cod_test}] STATUS={it_t.get('OPPORTUNITY_STATUS')} | "
-                f"MANAGED={it_t.get('MANAGED_STATUS_NAME')} | COMMENTS={repr(it_t.get('COMMENTS'))} | "
-                f"TAGS={repr(it_t.get('TRANSLATED_TAGS'))} | DISCARDED={it_t.get('IS_DISCARDED')}",
-                flush=True
-            )
-        else:
-            print(f"  [DEBUG {cod_test}] No devuelto por LicitaLAB BI (puede no estar en el workspace).", flush=True)
+    indice_ll = descargar_indice_multi_workspace(tokens)
 
     celdas_lote = []
     total_celdas_escritas = 0
@@ -403,8 +464,8 @@ def actualizar_compras_agiles():
             continue
 
         item_ll = indice_ll.get(codigo)
-        if not item_ll:
-            item_ll = consultar_codigo_puntual_licitalab(codigo)
+        if not item_ll and consultas_puntuales < 150:
+            item_ll = consultar_codigo_puntual_tokens(codigo, tokens)
             consultas_puntuales += 1
             time.sleep(0.08)
 
@@ -435,7 +496,7 @@ def actualizar_compras_agiles():
         total_celdas_escritas += len(celdas_lote)
 
     print(
-        f"=== ACTUALIZACIÓN COMPLETADA: {coincidencias} encontradas (puntuales: {consultas_puntuales}) | "
+        f"=== ACTUALIZACIÓN COMPLETADA: {coincidencias} encontradas | "
         f"{total_celdas_escritas} celdas escritas | {omitidas_cerradas} cerradas omitidas ===",
         flush=True
     )
