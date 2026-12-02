@@ -1,0 +1,35 @@
+name: Sincronizar Estados Compras Ágiles
+
+on:
+  schedule:
+    # Ejecución automática a las 08:30 y 14:30 hora Chile (11:30 y 17:30 UTC)
+    - cron: '30 11 * * 1-5'
+    - cron: '30 17 * * 1-5'
+  workflow_dispatch:
+
+jobs:
+  actualizar_compras_agiles:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests gspread google-auth
+
+      - name: Actualizar Compras Ágiles (MP + LicitaLAB)
+        env:
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+          GCP_JSON_BASE64: ${{ secrets.GCP_SA_KEY }}
+          MP_TICKET: ${{ secrets.MP_TICKET }}
+          LICITALAB_API_KEY: ${{ secrets.LICITALAB_API_KEY }}
+          LICITALAB_API_URL: ${{ secrets.LICITALAB_API_URL }}
+        run: |
+          python sync_compras_agiles.py
