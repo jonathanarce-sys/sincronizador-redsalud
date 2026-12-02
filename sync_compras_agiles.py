@@ -22,6 +22,10 @@ LICITALAB_API_URL = os.environ.get(
 ).strip()
 
 def obtener_tokens_licitalab():
+    """
+    Recolecta todos los tokens guardados en LICITALAB_TOKEN (separados por coma o salto de línea)
+    y cualquier otra variable de respaldo.
+    """
     tokens = []
     for k in ("LICITALAB_TOKEN", "LICITALAB_API_KEY", "TOKEN_LICITALAB", "LICITALAB_TOKENS"):
         v = os.environ.get(k, "").strip()
@@ -162,16 +166,29 @@ def puntaje_gestion_item(it):
 # 3. DESCARGA MULTI-WORKSPACE CON CONTROL HTTP 429
 # ==========================================
 def peticion_con_reintento(headers, params, etiqueta):
-    for intento in range(1, 4):
+    for intento in range(1, 3):
         try:
             resp = SESSION.get(LICITALAB_API_URL, headers=headers, params=params, timeout=45)
             if resp.status_code == 200:
                 return resp
             if resp.status_code == 429:
-                espera = int(resp.headers.get("Retry-After", 20 * intento))
-                print(f"  {etiqueta} HTTP 429 (límite de velocidad). Esperando {espera}s (intento {intento}/3)...", flush=True)
+                try:
+                    raw_retry = int(resp.headers.get("Retry-After", 15))
+                except Exception:
+                    raw_retry = 15
+
+                if raw_retry > 60:
+                    print(
+                        f"  {etiqueta} Cuota agotada en este token (Retry-After={raw_retry}s). Saltando al siguiente...",
+                        flush=True
+                    )
+                    return None
+
+                espera = min(max(raw_retry, 5), 30)
+                print(f"  {etiqueta} HTTP 429. Esperando {espera}s (intento {intento}/2)...", flush=True)
                 time.sleep(espera)
                 continue
+
             print(f"  {etiqueta} HTTP {resp.status_code}", flush=True)
             return None
         except Exception as e:
@@ -182,7 +199,8 @@ def peticion_con_reintento(headers, params, etiqueta):
 def descargar_indice_multi_workspace(tokens):
     indice = {}
     workspaces_detectados = set()
-    fecha_desde = (datetime.now() - timedelta(days=180)).strftime("%Y-%m-%dT00:00:00Z")
+    # Ventana de 60 días para optimizar cuota por minuto y traer toda la gestión activa
+    fecha_desde = (datetime.now() - timedelta(days=60)).strftime("%Y-%m-%dT00:00:00Z")
 
     for t_idx, token in enumerate(tokens, start=1):
         headers = {
@@ -193,7 +211,7 @@ def descargar_indice_multi_workspace(tokens):
         print(f"Consultando Token #{t_idx}/{len(tokens)} en LicitaLAB BI (desde {fecha_desde[:10]})...", flush=True)
 
         page = 1
-        while page <= 25:
+        while page <= 20:
             resp = peticion_con_reintento(
                 headers,
                 {"since": fecha_desde, "page": page, "limit": 1000},
@@ -240,11 +258,10 @@ def descargar_indice_multi_workspace(tokens):
                 break
 
             page += 1
-            time.sleep(2.5)
+            time.sleep(2.0)
 
-        # Pausa preventiva entre tokens para no saturar el límite por minuto de LicitaLAB
         if t_idx < len(tokens):
-            time.sleep(4.0)
+            time.sleep(3.0)
 
     print(f"Workspaces detectados ({len(workspaces_detectados)}): {sorted(workspaces_detectados)}", flush=True)
     return indice
@@ -406,6 +423,9 @@ def actualizar_compras_agiles():
     indices_destino = {c: mapa_col[norm_txt(c)] for c in columnas_objetivo if norm_txt(c) in mapa_col}
 
     indice_ll = descargar_indice_multi_workspace(tokens)
+    if not indice_ll:
+        print("AVISO: No se descargaron oportunidades en esta ventana (cuota API temporalmente agotada).", flush=True)
+        return
 
     celdas_lote = []
     total_celdas_escritas = 0
