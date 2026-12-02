@@ -12,9 +12,8 @@ from google.oauth2.service_account import Credentials
 # 1. CONFIGURACIÓN GENERAL
 # ==========================================
 SPREADSHEET_ID_REGISTRO = "1fzB-ErFxBBedIiDh5V5ZrqcA5qIm2ApV4nlzrTCSmmA"
-NOMBRE_HOJA_CA = "Detalle compra ágiles"
+NOMBRE_HOJA_CA = "Detalle compras ágiles"
 
-# Credenciales y endpoints (reutiliza los mismos Secrets de tu repo)
 MP_TICKET = os.environ.get("MP_TICKET") or os.environ.get("MERCADO_PUBLICO_TICKET") or ""
 LICITALAB_URL = (
     os.environ.get("LICITALAB_API_URL")
@@ -146,7 +145,6 @@ def consultar_licitalab(codigo):
         "x-api-key": LICITALAB_TOKEN,
         "Accept": "application/json",
     }
-    # Soporta búsqueda por query param o ruta directa según configuración del endpoint
     for url_cand, params in [
         (LICITALAB_URL, {"codigo": codigo}),
         (f"{LICITALAB_URL.rstrip('/')}/{codigo}", None),
@@ -173,13 +171,9 @@ def consultar_licitalab(codigo):
     return None
 
 def consolidar_respuesta_apis(codigo, mp_data, ll_data, estado_clinica_actual):
-    """
-    Combina datos de Mercado Público y LicitaLAB para completar las 10 columnas de seguimiento.
-    """
     estado_ca = ""
     monto_adj = 0
     sociedad_adj = ""
-    rut_ganador = ""
     holding = ""
     resultado = ""
     motivo_ll = ""
@@ -187,7 +181,6 @@ def consolidar_respuesta_apis(codigo, mp_data, ll_data, estado_clinica_actual):
     comentario_ll = ""
     rs_participo = False
 
-    # 1. Procesar respuesta oficial de Mercado Público
     if mp_data:
         cod_est = str(mp_data.get("CodigoEstado") or "").strip()
         estado_ca = str(mp_data.get("Estado") or ESTADOS_MP_MAP.get(cod_est, "")).strip()
@@ -228,7 +221,6 @@ def consolidar_respuesta_apis(codigo, mp_data, ll_data, estado_clinica_actual):
             holding = "COMPETENCIA"
             resultado = "Adjudicada Tercero"
 
-    # 2. Enriquecer / respaldar con LicitaLAB
     if ll_data:
         estado_ll = str(
             ll_data.get("estado_licitalab")
@@ -272,7 +264,6 @@ def consolidar_respuesta_apis(codigo, mp_data, ll_data, estado_clinica_actual):
         if not holding and ll_data.get("holding"):
             holding = str(ll_data.get("holding")).strip()
 
-    # 3. Normalizar estados derivados
     est_u = norm_txt(estado_ca)
     if not resultado:
         if "DESIERT" in est_u:
@@ -286,7 +277,6 @@ def consolidar_respuesta_apis(codigo, mp_data, ll_data, estado_clinica_actual):
 
     estado_monto = "Con monto adjudicado" if monto_adj > 0 else "Sin monto / Pendiente"
 
-    # Preservar Estado clínica si ya fue ingresado manualmente
     estado_clinica = estado_clinica_actual
     if not estado_clinica:
         if resultado == "Adjudicada RedSalud":
@@ -314,11 +304,15 @@ def actualizar_compras_agiles():
     print("=== INICIANDO ACTUALIZACIÓN DE COMPRAS ÁGILES (MP + LICITALAB) ===", flush=True)
     client = obtener_cliente_gspread()
     ss = client.open_by_key(SPREADSHEET_ID_REGISTRO)
+    pestanas = ss.worksheets()
 
-    ws = next((w for w in ss.worksheets() if norm_txt(w.title) == norm_txt(NOMBRE_HOJA_CA)), None)
+    ws = next((w for w in pestanas if norm_txt(w.title) == norm_txt(NOMBRE_HOJA_CA)), None)
     if not ws:
-        raise ValueError(f"No se encontró la pestaña '{NOMBRE_HOJA_CA}' en el libro.")
+        ws = next((w for w in pestanas if "COMPRA" in norm_txt(w.title) and "AGIL" in norm_txt(w.title)), None)
+    if not ws:
+        raise ValueError(f"No se encontró la pestaña '{NOMBRE_HOJA_CA}'. Disponibles: {[w.title for w in pestanas]}")
 
+    print(f"Pestaña seleccionada: '{ws.title}'", flush=True)
     datos = ws.get_all_values()
     if len(datos) < 2:
         print("La hoja no tiene registros para procesar.", flush=True)
@@ -335,7 +329,6 @@ def actualizar_compras_agiles():
     if idx_codigo is None:
         raise ValueError("No se encontró el encabezado 'Código' en la hoja.")
 
-    # Mapear columnas objetivo a actualizar
     columnas_objetivo = [
         "Monto Adjudicado",
         "Estado monto",
@@ -366,7 +359,6 @@ def actualizar_compras_agiles():
         if not codigo or "-" not in codigo:
             continue
 
-        # Verificar si ya está en estado terminal cerrado con monto para no re-consultar
         idx_res = indices_destino.get("Resultado")
         idx_est_ca = indices_destino.get("Estado Compra ágil")
         res_actual = norm_txt(fila[idx_res]) if (idx_res is not None and idx_res < len(fila)) else ""
@@ -397,7 +389,7 @@ def actualizar_compras_agiles():
                 celdas_actualizar.append(gspread.Cell(fila_excel, col_idx + 1, nuevo_val))
 
         procesadas += 1
-        time.sleep(0.4)  # Respetar límite de tasa de Mercado Público
+        time.sleep(0.4)
 
     if celdas_actualizar:
         ws.update_cells(celdas_actualizar, value_input_option="USER_ENTERED")
@@ -405,9 +397,3 @@ def actualizar_compras_agiles():
             f"=== ACTUALIZACIÓN COMPLETADA: {procesadas} compras ágiles evaluadas | "
             f"{len(celdas_actualizar)} celdas actualizadas | {omitidas_cerradas} cerradas omitidas ===",
             flush=True
-        )
-    else:
-        print(f"=== SIN CAMBIOS: {procesadas} compras ágiles evaluadas, {omitidas_cerradas} ya cerradas ===", flush=True)
-
-if __name__ == "__main__":
-    actualizar_compras_agiles()
