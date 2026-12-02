@@ -26,10 +26,11 @@ jobs:
 
       - name: Actualizar Compras Ágiles (MP + LicitaLAB)
         env:
+          GCP_JSON_BASE64: ${{ secrets.GCP_JSON_BASE64 }}
+          GCP_SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT }}
           GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
-          GCP_JSON_BASE64: ${{ secrets.GCP_SA_KEY }}
+          LICITALAB_TOKEN: ${{ secrets.LICITALAB_TOKEN }}
+          MERCADOPUBLICO_TICKET: ${{ secrets.MERCADOPUBLICO_TICKET }}
           MP_TICKET: ${{ secrets.MP_TICKET }}
-          LICITALAB_API_KEY: ${{ secrets.LICITALAB_API_KEY }}
-          LICITALAB_API_URL: ${{ secrets.LICITALAB_API_URL }}
-        run: |
-          python sync_compras_agiles.py
+          TICKET_MP: ${{ secrets.TICKET_MP }}
+        run: python sync_compras_agiles.py
