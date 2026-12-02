@@ -23,29 +23,24 @@ LICITALAB_API_URL = os.environ.get(
 
 def obtener_tokens_licitalab():
     """
-    Recolecta todos los tokens configurados en el entorno:
-    - LICITALAB_TOKEN / LICITALAB_API_KEY
-    - LICITALAB_TOKENS (separados por coma o salto de línea)
-    - Cualquier variable que comience con LICITALAB_TOKEN_ (ej. LICITALAB_TOKEN_AVANSALUD)
+    Lee todos los tokens guardados en LICITALAB_TOKEN (separados por coma o salto de línea)
+    y cualquier otra variable de respaldo.
     """
     tokens = []
-    for k in ("LICITALAB_TOKEN", "LICITALAB_API_KEY", "TOKEN_LICITALAB"):
+    for k in ("LICITALAB_TOKEN", "LICITALAB_API_KEY", "TOKEN_LICITALAB", "LICITALAB_TOKENS"):
         v = os.environ.get(k, "").strip()
-        if v and v not in tokens:
-            tokens.append(v)
-
-    multi = os.environ.get("LICITALAB_TOKENS", "").strip()
-    if multi:
-        for t in re.split(r"[,;\n\r]+", multi):
-            t = t.strip()
-            if t and t not in tokens:
-                tokens.append(t)
+        if v:
+            for t in re.split(r"[,;\n\r]+", v):
+                t = t.strip()
+                if t and t not in tokens:
+                    tokens.append(t)
 
     for k, v in os.environ.items():
         if k.startswith("LICITALAB_TOKEN_") and v.strip():
-            t = v.strip()
-            if t not in tokens:
-                tokens.append(t)
+            for t in re.split(r"[,;\n\r]+", v):
+                t = t.strip()
+                if t and t not in tokens:
+                    tokens.append(t)
 
     return tokens
 
@@ -148,10 +143,6 @@ def parsear_monto(val):
     return int(limpio) if limpio else 0
 
 def puntaje_gestion_item(it):
-    """
-    Calcula qué tan completa es la gestión de un registro en LicitaLAB
-    para priorizar el workspace que sí gestionó la compra ágil.
-    """
     score = 0
     if str(it.get("COMMENTS") or "").strip():
         score += 10
@@ -243,7 +234,7 @@ def descargar_indice_multi_workspace(tokens):
                 print(f"  [AVISO Token #{t_idx} Pág {page}] {repr(e)}", flush=True)
                 break
 
-    print(f"Workspaces detectados en la descarga: {sorted(workspaces_detectados)}", flush=True)
+    print(f"Workspaces detectados en la descarga ({len(workspaces_detectados)}): {sorted(workspaces_detectados)}", flush=True)
     return indice
 
 def consultar_codigo_puntual_tokens(codigo, tokens):
