@@ -4,6 +4,7 @@ import json
 import time
 import base64
 import unicodedata
+from datetime import datetime, timedelta
 import requests
 import gspread
 from google.oauth2.service_account import Credentials
@@ -13,28 +14,18 @@ from google.oauth2.service_account import Credentials
 # ==========================================
 SPREADSHEET_ID_REGISTRO = "1fzB-ErFxBBedIiDh5V5ZrqcA5qIm2ApV4nlzrTCSmmA"
 NOMBRE_HOJA_CA = "Detalle compras ágiles"
-LOTE_GUARDADO_SHEETS = 50  # Guarda en Google Sheets cada 50 filas procesadas
 
-MP_TICKET = next(
-    (os.environ[k].strip() for k in [
-        "MERCADOPUBLICO_TICKET", "MP_TICKET", "TICKET_MP", "MERCADO_PUBLICO_TICKET"
-    ] if k in os.environ and os.environ[k].strip()),
-    ""
-)
+LICITALAB_TOKEN = (
+    os.environ.get("LICITALAB_TOKEN")
+    or os.environ.get("LICITALAB_API_KEY")
+    or os.environ.get("TOKEN_LICITALAB")
+    or ""
+).strip()
 
-LICITALAB_URL = next(
-    (os.environ[k].strip() for k in [
-        "LICITALAB_API_URL", "LICITALAB_URL", "LICITALAB_ENDPOINT", "URL_LICITALAB"
-    ] if k in os.environ and os.environ[k].strip()),
-    "https://api.licitalab.cl/v1/licitaciones"
-)
-
-LICITALAB_TOKEN = next(
-    (os.environ[k].strip() for k in [
-        "LICITALAB_TOKEN", "LICITALAB_API_KEY", "TOKEN_LICITALAB", "API_KEY_LICITALAB"
-    ] if k in os.environ and os.environ[k].strip()),
-    ""
-)
+LICITALAB_API_URL = os.environ.get(
+    "LICITALAB_API_URL",
+    "https://biapi.licitalab.cl/bi/v2/opportunities"
+).strip()
 
 RUTS_BASE_REDSALUD = {
     "99533790", "96543000", "99568700", "96542000", "96537000",
@@ -58,15 +49,6 @@ CATALOGO_SOCIEDADES_RS = {
     "96524000": "RS Santiago",
     "96856000": "RS Santiago",
     "96942400": "RS Santiago",
-}
-
-ESTADOS_MP_MAP = {
-    "5": "Publicada",
-    "6": "Cerrada",
-    "7": "Desierta",
-    "8": "Adjudicada",
-    "18": "Revocada",
-    "19": "Suspendida",
 }
 
 SESSION = requests.Session()
@@ -108,6 +90,10 @@ def limpiar_rut_base(rut_str):
     return solo_dig[:-1] if len(solo_dig) in (8, 9) else solo_dig
 
 def es_redsalud(rut_str, nombre_str=""):
+    for r_raw in re.findall(r"(\d{1,2}\.?\d{3}\.?\d{3})-[\dkK]", str(rut_str or "")):
+        r_base = re.sub(r"[^0-9]", "", r_raw)
+        if r_base in RUTS_BASE_REDSALUD:
+            return True
     base = limpiar_rut_base(rut_str)
     if base in RUTS_BASE_REDSALUD:
         return True
@@ -126,141 +112,129 @@ def parsear_monto(val):
     return int(limpio) if limpio else 0
 
 # ==========================================
-# 3. CONSULTA RÁPIDA A MERCADO PÚBLICO Y LICITALAB
+# 3. DESCARGA MASIVA Y CONSULTA LICITALAB BI
 # ==========================================
-def consultar_mercado_publico(codigo):
-    if not MP_TICKET:
-        return None
-    url = "https://api.mercadopublico.cl/servicios/v1/publico/licitaciones.json"
-    params = {"codigo": codigo, "ticket": MP_TICKET}
-    for intento in range(2):
-        try:
-            resp = SESSION.get(url, params=params, timeout=8)
-            if resp.status_code == 200:
-                data = resp.json()
-                listado = data.get("Listado") or []
-                return listado[0] if listado else None
-            if resp.status_code in (429, 500, 502, 503):
-                time.sleep(1.5)
-        except Exception:
-            time.sleep(0.5)
-    return None
-
-def consultar_licitalab(codigo):
-    if not LICITALAB_TOKEN:
-        return None
-    headers = {
-        "Authorization": f"Bearer {LICITALAB_TOKEN}",
+def obtener_headers_licitalab():
+    return {
         "x-api-key": LICITALAB_TOKEN,
         "Accept": "application/json",
+        "User-Agent": "RedSalud-Sync/1.0"
     }
+
+def descargar_indice_licitalab(dias_atras=120):
+    """
+    Descarga en bloque las oportunidades recientes desde biapi.licitalab.cl
+    para cruzar cientos de códigos en milisegundos sin hacer miles de llamadas.
+    """
+    indice = {}
+    headers = obtener_headers_licitalab()
+    fecha_desde = (datetime.now() - timedelta(days=dias_atras)).strftime("%Y-%m-%dT00:00:00Z")
+    print(f"Descargando índice masivo desde LicitaLAB BI (desde {fecha_desde[:10]})...", flush=True)
+
     try:
-        resp = SESSION.get(LICITALAB_URL, headers=headers, params={"codigo": codigo}, timeout=6)
+        resp = SESSION.get(
+            LICITALAB_API_URL,
+            headers=headers,
+            params={"since": fecha_desde},
+            timeout=45
+        )
+        print(f"Respuesta LicitaLAB masiva HTTP: {resp.status_code}", flush=True)
         if resp.status_code == 200:
-            payload = resp.json()
-            if isinstance(payload, dict):
-                if "data" in payload:
-                    d = payload["data"]
-                    if isinstance(d, list) and d:
-                        return d[0]
-                    if isinstance(d, dict):
-                        return d
-                if "results" in payload and payload["results"]:
-                    return payload["results"][0]
-                if payload.get("codigo") or payload.get("estado"):
-                    return payload
-            elif isinstance(payload, list) and payload:
-                return payload[0]
+            data = resp.json()
+            items = data if isinstance(data, list) else (
+                data.get("data") or data.get("opportunities") or data.get("items") or []
+            )
+            for it in items:
+                if isinstance(it, dict):
+                    cod = str(it.get("OPPORTUNITY_CODE") or it.get("code") or "").strip().upper()
+                    if cod:
+                        indice[cod] = it
+            print(f"Índice LicitaLAB cargado en memoria: {len(indice)} oportunidades.", flush=True)
+            if items and isinstance(items[0], dict):
+                print(f"Campos disponibles en LicitaLAB: {list(items[0].keys())}", flush=True)
+    except Exception as e:
+        print(f"[AVISO] Error en descarga masiva LicitaLAB: {repr(e)}", flush=True)
+
+    return indice
+
+def consultar_codigo_puntual_licitalab(codigo):
+    headers = obtener_headers_licitalab()
+    try:
+        resp = SESSION.get(
+            LICITALAB_API_URL,
+            headers=headers,
+            params={"code": codigo},
+            timeout=10
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            items = data if isinstance(data, list) else (
+                data.get("data") or data.get("opportunities") or data.get("items") or []
+            )
+            for it in items:
+                if isinstance(it, dict):
+                    c = str(it.get("OPPORTUNITY_CODE") or it.get("code") or "").strip().upper()
+                    if c == codigo:
+                        return it
     except Exception:
         pass
     return None
 
-def consolidar_respuesta_apis(codigo, mp_data, ll_data, estado_clinica_actual):
-    estado_ca = ""
-    monto_adj = 0
-    sociedad_adj = ""
-    nombre_fantasia = ""
+def extraer_campos_licitalab(item, estado_clinica_actual):
+    estado_ca = str(item.get("OPPORTUNITY_STATUS") or item.get("status") or "").strip()
+    adj_raw = str(item.get("AWARDED_PROVIDERS") or item.get("award") or item.get("awarded_providers") or "").strip()
+
+    m_raw = item.get("TOTAL_AWARDED_AMOUNT")
+    if m_raw is None or m_raw == "":
+        m_raw = item.get("AVAILABLE_AMOUNT")
+    monto_adj = parsear_monto(m_raw)
+
+    motivo_ll = str(
+        item.get("DISCARD_REASON")
+        or item.get("MOTIVO")
+        or item.get("reason")
+        or item.get("motivo")
+        or ""
+    ).strip()
+
+    estado_ll = str(
+        item.get("INTERNAL_STATUS")
+        or item.get("ESTADO_LICITALAB")
+        or item.get("stage")
+        or estado_ca
+    ).strip()
+
+    comentario_ll = str(
+        item.get("COMMENTS")
+        or item.get("COMMENT")
+        or item.get("OBSERVATIONS")
+        or item.get("notes")
+        or item.get("comentario")
+        or ""
+    ).strip()
+
+    nombre_fantasia = str(
+        item.get("FANTASY_NAME")
+        or item.get("NOMBRE_FANTASIA")
+        or adj_raw
+    ).strip()
+
+    sociedad_adj = adj_raw
     holding = ""
     resultado = ""
-    motivo_ll = ""
-    estado_ll = ""
-    comentario_ll = ""
-    rs_participo = False
 
-    if mp_data:
-        cod_est = str(mp_data.get("CodigoEstado") or "").strip()
-        estado_ca = str(mp_data.get("Estado") or ESTADOS_MP_MAP.get(cod_est, "")).strip()
-
-        items = (mp_data.get("Items") or {}).get("Listado") or []
-        ganadores_rs = []
-        ganadores_otros = []
-        fantasias = []
-        monto_rs_total = 0
-        monto_otros_total = 0
-
-        for it in items:
-            adj = it.get("Adjudicacion") or {}
-            rut_p = str(adj.get("RutProveedor") or "").strip()
-            nom_p = str(adj.get("NombreProveedor") or "").strip()
-            cant = float(adj.get("Cantidad") or 1)
-            monto_u = float(adj.get("MontoUnitario") or 0)
-            monto_item = int(round(cant * monto_u)) if monto_u > 0 else parsear_monto(adj.get("MontoTotal"))
-
-            if rut_p or nom_p:
-                if nom_p:
-                    fantasias.append(nom_p)
-                if es_redsalud(rut_p, nom_p):
-                    rs_participo = True
-                    monto_rs_total += monto_item
-                    base = limpiar_rut_base(rut_p)
-                    etiqueta_rs = CATALOGO_SOCIEDADES_RS.get(base, nom_p)
-                    ganadores_rs.append(f"{etiqueta_rs} ({rut_p})" if rut_p else etiqueta_rs)
-                else:
-                    monto_otros_total += monto_item
-                    ganadores_otros.append(f"{nom_p} ({rut_p})" if rut_p else nom_p)
-
-        if fantasias:
-            nombre_fantasia = " / ".join(dict.fromkeys(fantasias))
-
-        if ganadores_rs:
-            monto_adj = monto_rs_total
-            sociedad_adj = " / ".join(dict.fromkeys(ganadores_rs))
+    if adj_raw:
+        if es_redsalud(adj_raw, adj_raw):
             holding = "REDSALUD"
             resultado = "Adjudicada RedSalud"
-        elif ganadores_otros:
-            monto_adj = monto_otros_total
-            sociedad_adj = " / ".join(dict.fromkeys(ganadores_otros))
-            holding = "COMPETENCIA"
+            ruts_m = re.findall(r"(\d{1,2}\.?\d{3}\.?\d{3})-[\dkK]", adj_raw)
+            if ruts_m:
+                base = re.sub(r"[^0-9]", "", ruts_m[0])
+                if base in CATALOGO_SOCIEDADES_RS:
+                    sociedad_adj = f"{CATALOGO_SOCIEDADES_RS[base]} ({adj_raw})"
+        else:
+            holding = str(item.get("HOLDING") or "COMPETENCIA").strip()
             resultado = "Adjudicada Tercero"
-
-    if ll_data:
-        estado_ll = str(ll_data.get("estado_licitalab") or ll_data.get("estado") or ll_data.get("status") or "").strip()
-        motivo_ll = str(ll_data.get("motivo") or ll_data.get("motivo_no_adjudicacion") or ll_data.get("causal") or "").strip()
-        comentario_ll = str(ll_data.get("comentario") or ll_data.get("observacion") or ll_data.get("comentarios") or "").strip()
-
-        if not nombre_fantasia:
-            nombre_fantasia = str(ll_data.get("nombre_fantasia") or ll_data.get("fantasia") or "").strip()
-
-        if not estado_ca:
-            estado_ca = str(ll_data.get("estado_mercado_publico") or estado_ll).strip()
-
-        if monto_adj == 0:
-            monto_adj = parsear_monto(ll_data.get("monto_adjudicado") or ll_data.get("monto"))
-
-        if not sociedad_adj:
-            soc_ll = str(ll_data.get("sociedad_adjudicada") or ll_data.get("adjudicatario") or "").strip()
-            rut_ll = str(ll_data.get("rut_adjudicado") or "").strip()
-            if soc_ll or rut_ll:
-                sociedad_adj = f"{soc_ll} ({rut_ll})".strip(" ()")
-                if es_redsalud(rut_ll, soc_ll):
-                    holding = "REDSALUD"
-                    resultado = "Adjudicada RedSalud"
-                else:
-                    holding = str(ll_data.get("holding") or "COMPETENCIA").strip()
-                    resultado = "Adjudicada Tercero"
-
-        if not holding and ll_data.get("holding"):
-            holding = str(ll_data.get("holding")).strip()
 
     est_u = norm_txt(estado_ca)
     if not resultado:
@@ -270,17 +244,16 @@ def consolidar_respuesta_apis(codigo, mp_data, ll_data, estado_clinica_actual):
             resultado = "Cancelada / Revocada"
         elif "ADJUDICAD" in est_u:
             resultado = "Adjudicada"
+        elif "CERRAD" in est_u:
+            resultado = "Cerrada / En evaluación"
         elif estado_ca:
             resultado = "En proceso"
 
     estado_monto = "Con monto adjudicado" if monto_adj > 0 else "Sin monto / Pendiente"
 
     estado_clinica = estado_clinica_actual
-    if not estado_clinica:
-        if resultado == "Adjudicada RedSalud":
-            estado_clinica = "Adjudicada"
-        elif rs_participo:
-            estado_clinica = "Ofertada"
+    if not estado_clinica and resultado == "Adjudicada RedSalud":
+        estado_clinica = "Adjudicada"
 
     return {
         "Monto Adjudicado": monto_adj if monto_adj > 0 else "",
@@ -297,14 +270,12 @@ def consolidar_respuesta_apis(codigo, mp_data, ll_data, estado_clinica_actual):
     }
 
 # ==========================================
-# 4. ORQUESTADOR CON GUARDADO INCREMENTAL
+# 4. ORQUESTADOR DE ACTUALIZACIÓN EN SHEETS
 # ==========================================
 def actualizar_compras_agiles():
-    print("=== INICIANDO ACTUALIZACIÓN DE COMPRAS ÁGILES (MP + LICITALAB) ===", flush=True)
-    print(f"Estado Credenciales -> MP_TICKET: {'OK' if MP_TICKET else 'VACÍO'} | LICITALAB_TOKEN: {'OK' if LICITALAB_TOKEN else 'VACÍO'}", flush=True)
-
-    if not MP_TICKET and not LICITALAB_TOKEN:
-        raise ValueError("Faltan los Secrets de Mercado Público y LicitaLAB en el workflow YAML.")
+    print("=== INICIANDO ACTUALIZACIÓN DE COMPRAS ÁGILES (100% LICITALAB BI) ===", flush=True)
+    if not LICITALAB_TOKEN:
+        raise ValueError("Falta LICITALAB_TOKEN en las variables de entorno.")
 
     client = obtener_cliente_gspread()
     ss = client.open_by_key(SPREADSHEET_ID_REGISTRO)
@@ -319,7 +290,7 @@ def actualizar_compras_agiles():
     print(f"Pestaña seleccionada: '{ws.title}'", flush=True)
     datos = ws.get_all_values()
     if len(datos) < 2:
-        print("La hoja no tiene registros para procesar.", flush=True)
+        print("La hoja no tiene registros.", flush=True)
         return
 
     cabecera = datos[0]
@@ -346,13 +317,14 @@ def actualizar_compras_agiles():
         "Estado Licitalab",
         "Comentario licitalab",
     ]
-    indices_destino = {}
-    for col_name in columnas_objetivo:
-        k = norm_txt(col_name)
-        if k in mapa_col:
-            indices_destino[col_name] = mapa_col[k]
+    indices_destino = {c: mapa_col[norm_txt(c)] for c in columnas_objetivo if norm_txt(c) in mapa_col}
 
-    pendientes = []
+    # 1. Descarga masiva en 1 sola petición
+    indice_ll = descargar_indice_licitalab(dias_atras=120)
+
+    celdas_actualizar = []
+    coincidencias = 0
+    consultas_puntuales = 0
     omitidas_cerradas = 0
 
     for r_idx in range(1, len(datos)):
@@ -375,46 +347,42 @@ def actualizar_compras_agiles():
         )
         if ya_cerrada_completa:
             omitidas_cerradas += 1
-        else:
-            pendientes.append((r_idx, fila, codigo))
+            continue
 
-    total_pendientes = len(pendientes)
-    print(f"Total filas en hoja: {len(datos) - 1} | Pendientes a consultar: {total_pendientes} | Ya cerradas omitidas: {omitidas_cerradas}", flush=True)
+        item_ll = indice_ll.get(codigo)
+        if not item_ll and consultas_puntuales < 150:
+            item_ll = consultar_codigo_puntual_licitalab(codigo)
+            consultas_puntuales += 1
+            time.sleep(0.1)
 
-    celdas_lote = []
-    total_celdas_guardadas = 0
-    procesadas = 0
+        if not item_ll:
+            continue
 
-    for idx_p, (r_idx, fila, codigo) in enumerate(pendientes, start=1):
+        coincidencias += 1
         idx_est_cli = indices_destino.get("Estado clínica")
         est_cli_actual = str(fila[idx_est_cli]).strip() if (idx_est_cli is not None and idx_est_cli < len(fila)) else ""
 
-        mp_data = consultar_mercado_publico(codigo)
-        ll_data = consultar_licitalab(codigo)
+        valores_nuevos = extraer_campos_licitalab(item_ll, est_cli_actual)
+        fila_excel = r_idx + 1
 
-        if mp_data or ll_data:
-            valores_nuevos = consolidar_respuesta_apis(codigo, mp_data, ll_data, est_cli_actual)
-            fila_excel = r_idx + 1
+        for col_name, col_idx in indices_destino.items():
+            nuevo_val = valores_nuevos.get(col_name, "")
+            val_anterior = str(fila[col_idx]).strip() if col_idx < len(fila) else ""
+            if str(nuevo_val).strip() != val_anterior and str(nuevo_val).strip() != "":
+                celdas_actualizar.append(gspread.Cell(fila_excel, col_idx + 1, nuevo_val))
 
-            for col_name, col_idx in indices_destino.items():
-                nuevo_val = valores_nuevos.get(col_name, "")
-                val_anterior = str(fila[col_idx]).strip() if col_idx < len(fila) else ""
-                if str(nuevo_val).strip() != val_anterior and str(nuevo_val).strip() != "":
-                    celdas_lote.append(gspread.Cell(fila_excel, col_idx + 1, nuevo_val))
-
-        procesadas += 1
-
-        # Log y guardado incremental cada 50 filas
-        if idx_p % LOTE_GUARDADO_SHEETS == 0 or idx_p == total_pendientes:
-            if celdas_lote:
-                ws.update_cells(celdas_lote, value_input_option="USER_ENTERED")
-                total_celdas_guardadas += len(celdas_lote)
-                celdas_lote = []
-            print(f"  [Progreso] {idx_p}/{total_pendientes} evaluadas | Celdas escritas acumuladas: {total_celdas_guardadas}", flush=True)
-
-        time.sleep(0.2)
-
-    print(f"=== ACTUALIZACIÓN COMPLETADA: {procesadas} evaluadas | {total_celdas_guardadas} celdas actualizadas | {omitidas_cerradas} cerradas omitidas ===", flush=True)
+    if celdas_actualizar:
+        ws.update_cells(celdas_actualizar, value_input_option="USER_ENTERED")
+        print(
+            f"=== ACTUALIZACIÓN COMPLETADA: {coincidencias} compras ágiles encontradas | "
+            f"{len(celdas_actualizar)} celdas escritas | {omitidas_cerradas} ya cerradas omitidas ===",
+            flush=True
+        )
+    else:
+        print(
+            f"=== SIN CAMBIOS NUEVOS: {coincidencias} encontradas | {omitidas_cerradas} ya cerradas omitidas ===",
+            flush=True
+        )
 
 if __name__ == "__main__":
     actualizar_compras_agiles()
