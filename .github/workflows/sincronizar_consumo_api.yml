@@ -1,31 +1,33 @@
-name: Sincronización Automática API Mercado Público
+name: Sincronizar Estados Compras Ágiles
 
 on:
   schedule:
-    # Lunes a viernes a las 07:00 AM hora de Chile (10:00 UTC)
-    - cron: '0 10 * * 1-5'
+    # Ejecución automática a las 08:30 y 14:30 hora Chile (11:30 y 17:30 UTC)
+    - cron: '30 11 * * 1-5'
+    - cron: '30 17 * * 1-5'
   workflow_dispatch:
 
 jobs:
-  actualizar-consumo:
+  actualizar_compras_agiles:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout del repositorio
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - name: Configurar Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: '3.11'
 
       - name: Instalar dependencias
         run: |
+          python -m pip install --upgrade pip
           pip install requests gspread google-auth
 
-      - name: Ejecutar consulta API Mercado Público
+      - name: Actualizar Compras Ágiles (LicitaLAB BI)
         env:
           GCP_JSON_BASE64: ${{ secrets.GCP_JSON_BASE64 }}
-          MERCADOPUBLICO_TICKET: ${{ secrets.MERCADOPUBLICO_TICKET }}
-        run: |
-          python consultar_oc_licitalab_api.py
+          GCP_SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+          LICITALAB_TOKEN: ${{ secrets.LICITALAB_TOKEN }}
+        run: python sync_compras_agiles.py
