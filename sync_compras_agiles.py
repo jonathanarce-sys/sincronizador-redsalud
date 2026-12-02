@@ -222,32 +222,15 @@ def consolidar_respuesta_apis(codigo, mp_data, ll_data, estado_clinica_actual):
             resultado = "Adjudicada Tercero"
 
     if ll_data:
-        estado_ll = str(
-            ll_data.get("estado_licitalab")
-            or ll_data.get("estado")
-            or ll_data.get("status")
-            or ""
-        ).strip()
-        motivo_ll = str(
-            ll_data.get("motivo")
-            or ll_data.get("motivo_no_adjudicacion")
-            or ll_data.get("causal")
-            or ""
-        ).strip()
-        comentario_ll = str(
-            ll_data.get("comentario")
-            or ll_data.get("observacion")
-            or ll_data.get("comentarios")
-            or ""
-        ).strip()
+        estado_ll = str(ll_data.get("estado_licitalab") or ll_data.get("estado") or ll_data.get("status") or "").strip()
+        motivo_ll = str(ll_data.get("motivo") or ll_data.get("motivo_no_adjudicacion") or ll_data.get("causal") or "").strip()
+        comentario_ll = str(ll_data.get("comentario") or ll_data.get("observacion") or ll_data.get("comentarios") or "").strip()
 
         if not estado_ca:
             estado_ca = str(ll_data.get("estado_mercado_publico") or estado_ll).strip()
 
         if monto_adj == 0:
-            monto_adj = parsear_monto(
-                ll_data.get("monto_adjudicado") or ll_data.get("monto")
-            )
+            monto_adj = parsear_monto(ll_data.get("monto_adjudicado") or ll_data.get("monto"))
 
         if not sociedad_adj:
             soc_ll = str(ll_data.get("sociedad_adjudicada") or ll_data.get("adjudicatario") or "").strip()
@@ -393,7 +376,9 @@ def actualizar_compras_agiles():
 
     if celdas_actualizar:
         ws.update_cells(celdas_actualizar, value_input_option="USER_ENTERED")
-        print(
-            f"=== ACTUALIZACIÓN COMPLETADA: {procesadas} compras ágiles evaluadas | "
-            f"{len(celdas_actualizar)} celdas actualizadas | {omitidas_cerradas} cerradas omitidas ===",
-            flush=True
+        print(f"=== ACTUALIZACIÓN COMPLETADA: {procesadas} evaluadas | {len(celdas_actualizar)} celdas actualizadas | {omitidas_cerradas} cerradas omitidas ===", flush=True)
+    else:
+        print(f"=== SIN CAMBIOS: {procesadas} compras ágiles evaluadas, {omitidas_cerradas} ya cerradas ===", flush=True)
+
+if __name__ == "__main__":
+    actualizar_compras_agiles()
