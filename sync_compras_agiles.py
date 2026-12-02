@@ -82,6 +82,11 @@ def norm_txt(s):
     s = unicodedata.normalize("NFD", str(s or "")).encode("ascii", "ignore").decode("utf-8")
     return re.sub(r"\s+", " ", s).strip().upper()
 
+def limpiar_codigo(val):
+    s = str(val or "").strip().upper()
+    m = re.search(r"\b\d{3,8}-\d{1,5}-[A-Z0-9]+\b", s)
+    return m.group(0) if m else s
+
 def limpiar_rut_base(rut_str):
     m = re.search(r"(\d{1,2}\.?\d{3}\.?\d{3})-[\dkK]", str(rut_str or ""))
     if m:
@@ -112,7 +117,7 @@ def parsear_monto(val):
     return int(limpio) if limpio else 0
 
 # ==========================================
-# 3. DESCARGA MASIVA Y CONSULTA LICITALAB BI
+# 3. DESCARGA PAGINADA DE LICITALAB BI
 # ==========================================
 def obtener_headers_licitalab():
     return {
@@ -121,104 +126,143 @@ def obtener_headers_licitalab():
         "User-Agent": "RedSalud-Sync/1.0"
     }
 
-def descargar_indice_licitalab(dias_atras=120):
+def descargar_indice_completo_licitalab():
     """
-    Descarga en bloque las oportunidades recientes desde biapi.licitalab.cl
-    para cruzar cientos de códigos en milisegundos sin hacer miles de llamadas.
+    Descarga TODAS las páginas disponibles desde biapi.licitalab.cl/bi/v2/opportunities
+    (evitando el límite de 1.000 registros por página).
     """
     indice = {}
     headers = obtener_headers_licitalab()
-    fecha_desde = (datetime.now() - timedelta(days=dias_atras)).strftime("%Y-%m-%dT00:00:00Z")
-    print(f"Descargando índice masivo desde LicitaLAB BI (desde {fecha_desde[:10]})...", flush=True)
+    fecha_desde = (datetime.now() - timedelta(days=180)).strftime("%Y-%m-%dT00:00:00Z")
 
-    try:
-        resp = SESSION.get(
-            LICITALAB_API_URL,
-            headers=headers,
-            params={"since": fecha_desde},
-            timeout=45
-        )
-        print(f"Respuesta LicitaLAB masiva HTTP: {resp.status_code}", flush=True)
-        if resp.status_code == 200:
+    page = 1
+    while page <= 25:
+        try:
+            resp = SESSION.get(
+                LICITALAB_API_URL,
+                headers=headers,
+                params={"since": fecha_desde, "page": page, "limit": 1000},
+                timeout=45
+            )
+            if resp.status_code != 200:
+                print(f"  [Página {page}] HTTP {resp.status_code}", flush=True)
+                break
+
             data = resp.json()
             items = data if isinstance(data, list) else (
                 data.get("data") or data.get("opportunities") or data.get("items") or []
             )
+            if not items:
+                break
+
+            nuevos_en_pagina = 0
             for it in items:
                 if isinstance(it, dict):
-                    cod = str(it.get("OPPORTUNITY_CODE") or it.get("code") or "").strip().upper()
+                    cod = limpiar_codigo(it.get("OPPORTUNITY_CODE") or it.get("code") or "")
+                    if cod and cod not in indice:
+                        nuevos_en_pagina += 1
                     if cod:
                         indice[cod] = it
-            print(f"Índice LicitaLAB cargado en memoria: {len(indice)} oportunidades.", flush=True)
-            if items and isinstance(items[0], dict):
-                print(f"Campos disponibles en LicitaLAB: {list(items[0].keys())}", flush=True)
-    except Exception as e:
-        print(f"[AVISO] Error en descarga masiva LicitaLAB: {repr(e)}", flush=True)
+
+            print(f"  [Página {page}] {len(items)} registros recibidos | Nuevos únicos: {nuevos_en_pagina} | Total acumulado: {len(indice)}", flush=True)
+
+            # Si la API ignora el parámetro 'page' y devuelve exactamente los mismos 1000, cortamos el ciclo
+            if nuevos_en_pagina == 0 or len(items) < 1000:
+                break
+
+            page += 1
+            time.sleep(0.3)
+        except Exception as e:
+            print(f"  [AVISO Página {page}] {repr(e)}", flush=True)
+            break
+
+    # Si hubo exactamente 1000 y no paginó por 'page', traemos también los últimos 20 días para asegurar los más recientes
+    if len(indice) == 1000:
+        fecha_reciente = (datetime.now() - timedelta(days=20)).strftime("%Y-%m-%dT00:00:00Z")
+        try:
+            resp_rec = SESSION.get(
+                LICITALAB_API_URL,
+                headers=headers,
+                params={"since": fecha_reciente},
+                timeout=45
+            )
+            if resp_rec.status_code == 200:
+                data_r = resp_rec.json()
+                items_r = data_r if isinstance(data_r, list) else (
+                    data_r.get("data") or data_r.get("opportunities") or data_r.get("items") or []
+                )
+                for it in items_r:
+                    if isinstance(it, dict):
+                        cod = limpiar_codigo(it.get("OPPORTUNITY_CODE") or it.get("code") or "")
+                        if cod:
+                            indice[cod] = it
+                print(f"  [Refresco últimos 20 días] Total acumulado en índice: {len(indice)}", flush=True)
+        except Exception:
+            pass
+
+    if indice:
+        muestra = list(indice.keys())[:5]
+        print(f"Ejemplos de códigos en LicitaLAB: {muestra}", flush=True)
 
     return indice
 
 def consultar_codigo_puntual_licitalab(codigo):
     headers = obtener_headers_licitalab()
-    try:
-        resp = SESSION.get(
-            LICITALAB_API_URL,
-            headers=headers,
-            params={"code": codigo},
-            timeout=10
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            items = data if isinstance(data, list) else (
-                data.get("data") or data.get("opportunities") or data.get("items") or []
+    for param_key in ("code", "search", "q"):
+        try:
+            resp = SESSION.get(
+                LICITALAB_API_URL,
+                headers=headers,
+                params={param_key: codigo},
+                timeout=10
             )
-            for it in items:
-                if isinstance(it, dict):
-                    c = str(it.get("OPPORTUNITY_CODE") or it.get("code") or "").strip().upper()
-                    if c == codigo:
-                        return it
-    except Exception:
-        pass
+            if resp.status_code == 200:
+                data = resp.json()
+                items = data if isinstance(data, list) else (
+                    data.get("data") or data.get("opportunities") or data.get("items") or []
+                )
+                for it in items:
+                    if isinstance(it, dict):
+                        c = limpiar_codigo(it.get("OPPORTUNITY_CODE") or it.get("code") or "")
+                        if c == codigo:
+                            return it
+        except Exception:
+            continue
     return None
 
+# ==========================================
+# 4. MAPEO EXACTO DE CAMPOS DE LICITALAB BI
+# ==========================================
 def extraer_campos_licitalab(item, estado_clinica_actual):
-    estado_ca = str(item.get("OPPORTUNITY_STATUS") or item.get("status") or "").strip()
-    adj_raw = str(item.get("AWARDED_PROVIDERS") or item.get("award") or item.get("awarded_providers") or "").strip()
+    estado_ca = str(item.get("OPPORTUNITY_STATUS") or "").strip()
+    adj_raw = str(item.get("AWARDED_PROVIDERS") or "").strip()
 
-    m_raw = item.get("TOTAL_AWARDED_AMOUNT")
-    if m_raw is None or m_raw == "":
-        m_raw = item.get("AVAILABLE_AMOUNT")
-    monto_adj = parsear_monto(m_raw)
+    # Priorizar WON_AMOUNT (monto ganado), luego TOTAL_AWARDED_AMOUNT, luego APPLIED_AMOUNT
+    monto_adj = parsear_monto(item.get("WON_AMOUNT"))
+    if monto_adj == 0:
+        monto_adj = parsear_monto(item.get("TOTAL_AWARDED_AMOUNT"))
+    if monto_adj == 0 and norm_txt(estado_ca) == "ADJUDICADA":
+        monto_adj = parsear_monto(item.get("APPLIED_AMOUNT"))
 
-    motivo_ll = str(
-        item.get("DISCARD_REASON")
-        or item.get("MOTIVO")
-        or item.get("reason")
-        or item.get("motivo")
-        or ""
-    ).strip()
-
+    # Estado interno de gestión en LicitaLAB
     estado_ll = str(
-        item.get("INTERNAL_STATUS")
-        or item.get("ESTADO_LICITALAB")
-        or item.get("stage")
-        or estado_ca
-    ).strip()
-
-    comentario_ll = str(
-        item.get("COMMENTS")
-        or item.get("COMMENT")
-        or item.get("OBSERVATIONS")
-        or item.get("notes")
-        or item.get("comentario")
+        item.get("MANAGED_STATUS_NAME")
+        or item.get("MANAGED_STATUS")
         or ""
     ).strip()
 
-    nombre_fantasia = str(
-        item.get("FANTASY_NAME")
-        or item.get("NOMBRE_FANTASIA")
-        or adj_raw
-    ).strip()
+    # Comentarios y motivo
+    comentario_ll = str(item.get("COMMENTS") or "").strip()
+    is_discarded = str(item.get("IS_DISCARDED") or "").strip().lower() in ("true", "1", "si", "sí")
+    tags = str(item.get("TRANSLATED_TAGS") or "").strip()
 
+    motivo_ll = ""
+    if is_discarded:
+        motivo_ll = comentario_ll if comentario_ll else (tags if tags else "Descartada en LicitaLAB")
+    elif "DESIERT" in norm_txt(estado_ca) or "REVOCAD" in norm_txt(estado_ca):
+        motivo_ll = estado_ca
+
+    nombre_fantasia = adj_raw
     sociedad_adj = adj_raw
     holding = ""
     resultado = ""
@@ -233,7 +277,7 @@ def extraer_campos_licitalab(item, estado_clinica_actual):
                 if base in CATALOGO_SOCIEDADES_RS:
                     sociedad_adj = f"{CATALOGO_SOCIEDADES_RS[base]} ({adj_raw})"
         else:
-            holding = str(item.get("HOLDING") or "COMPETENCIA").strip()
+            holding = "COMPETENCIA"
             resultado = "Adjudicada Tercero"
 
     est_u = norm_txt(estado_ca)
@@ -252,8 +296,11 @@ def extraer_campos_licitalab(item, estado_clinica_actual):
     estado_monto = "Con monto adjudicado" if monto_adj > 0 else "Sin monto / Pendiente"
 
     estado_clinica = estado_clinica_actual
-    if not estado_clinica and resultado == "Adjudicada RedSalud":
-        estado_clinica = "Adjudicada"
+    if not estado_clinica:
+        if resultado == "Adjudicada RedSalud":
+            estado_clinica = "Adjudicada"
+        elif parsear_monto(item.get("APPLIED_AMOUNT")) > 0:
+            estado_clinica = "Ofertada"
 
     return {
         "Monto Adjudicado": monto_adj if monto_adj > 0 else "",
@@ -270,7 +317,7 @@ def extraer_campos_licitalab(item, estado_clinica_actual):
     }
 
 # ==========================================
-# 4. ORQUESTADOR DE ACTUALIZACIÓN EN SHEETS
+# 5. ORQUESTADOR DE ACTUALIZACIÓN EN SHEETS
 # ==========================================
 def actualizar_compras_agiles():
     print("=== INICIANDO ACTUALIZACIÓN DE COMPRAS ÁGILES (100% LICITALAB BI) ===", flush=True)
@@ -319,8 +366,12 @@ def actualizar_compras_agiles():
     ]
     indices_destino = {c: mapa_col[norm_txt(c)] for c in columnas_objetivo if norm_txt(c) in mapa_col}
 
-    # 1. Descarga masiva en 1 sola petición
-    indice_ll = descargar_indice_licitalab(dias_atras=120)
+    # Mostrar muestra de códigos de la hoja para diagnóstico
+    codigos_hoja = [limpiar_codigo(r[idx_codigo]) for r in datos[1:10] if idx_codigo < len(r) and r[idx_codigo].strip()]
+    print(f"Ejemplos de códigos en la hoja: {codigos_hoja[:5]}", flush=True)
+
+    # 1. Descarga paginada completa desde LicitaLAB
+    indice_ll = descargar_indice_completo_licitalab()
 
     celdas_actualizar = []
     coincidencias = 0
@@ -329,7 +380,7 @@ def actualizar_compras_agiles():
 
     for r_idx in range(1, len(datos)):
         fila = datos[r_idx]
-        codigo = str(fila[idx_codigo]).strip().upper() if idx_codigo < len(fila) else ""
+        codigo = limpiar_codigo(fila[idx_codigo]) if idx_codigo < len(fila) else ""
         if not codigo or "-" not in codigo:
             continue
 
@@ -350,7 +401,7 @@ def actualizar_compras_agiles():
             continue
 
         item_ll = indice_ll.get(codigo)
-        if not item_ll and consultas_puntuales < 150:
+        if not item_ll and consultas_puntuales < 200:
             item_ll = consultar_codigo_puntual_licitalab(codigo)
             consultas_puntuales += 1
             time.sleep(0.1)
@@ -380,7 +431,8 @@ def actualizar_compras_agiles():
         )
     else:
         print(
-            f"=== SIN CAMBIOS NUEVOS: {coincidencias} encontradas | {omitidas_cerradas} ya cerradas omitidas ===",
+            f"=== SIN CAMBIOS NUEVOS: {coincidencias} encontradas (consultas puntuales: {consultas_puntuales}) | "
+            f"{omitidas_cerradas} ya cerradas omitidas ===",
             flush=True
         )
 
