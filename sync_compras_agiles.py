@@ -14,18 +14,26 @@ from google.oauth2.service_account import Credentials
 SPREADSHEET_ID_REGISTRO = "1fzB-ErFxBBedIiDh5V5ZrqcA5qIm2ApV4nlzrTCSmmA"
 NOMBRE_HOJA_CA = "Detalle compras ágiles"
 
-MP_TICKET = os.environ.get("MP_TICKET") or os.environ.get("MERCADO_PUBLICO_TICKET") or ""
-LICITALAB_URL = (
-    os.environ.get("LICITALAB_API_URL")
-    or os.environ.get("LICITALAB_ENDPOINT")
-    or "https://api.licitalab.cl/v1/licitaciones"
-).strip()
-LICITALAB_TOKEN = (
-    os.environ.get("LICITALAB_API_KEY")
-    or os.environ.get("LICITALAB_TOKEN")
-    or os.environ.get("TOKEN_LICITALAB")
-    or ""
-).strip()
+MP_TICKET = next(
+    (os.environ[k].strip() for k in [
+        "MERCADOPUBLICO_TICKET", "MP_TICKET", "TICKET_MP", "MERCADO_PUBLICO_TICKET"
+    ] if k in os.environ and os.environ[k].strip()),
+    ""
+)
+
+LICITALAB_URL = next(
+    (os.environ[k].strip() for k in [
+        "LICITALAB_API_URL", "LICITALAB_URL", "LICITALAB_ENDPOINT", "URL_LICITALAB"
+    ] if k in os.environ and os.environ[k].strip()),
+    "https://api.licitalab.cl/v1/licitaciones"
+)
+
+LICITALAB_TOKEN = next(
+    (os.environ[k].strip() for k in [
+        "LICITALAB_TOKEN", "LICITALAB_API_KEY", "TOKEN_LICITALAB", "API_KEY_LICITALAB"
+    ] if k in os.environ and os.environ[k].strip()),
+    ""
+)
 
 RUTS_BASE_REDSALUD = {
     "99533790", "96543000", "99568700", "96542000", "96537000",
@@ -65,8 +73,8 @@ ESTADOS_MP_MAP = {
 # ==========================================
 def obtener_cliente_gspread():
     posibles = [
-        "GCP_JSON_BASE64", "GCP_SERVICE_ACCOUNT", "GOOGLE_CREDENTIALS",
-        "GCP_JSON", "GCP_SA_KEY", "GCP_CREDENTIALS"
+        "GCP_JSON_BASE64", "GCP_SERVICE_ACCOUNT", "GCP_SA_KEY",
+        "GOOGLE_CREDENTIALS", "GCP_JSON", "GCP_CREDENTIALS"
     ]
     val = next((os.environ[k].strip() for k in posibles if k in os.environ and os.environ[k].strip()), None)
     if not val:
@@ -174,6 +182,7 @@ def consolidar_respuesta_apis(codigo, mp_data, ll_data, estado_clinica_actual):
     estado_ca = ""
     monto_adj = 0
     sociedad_adj = ""
+    nombre_fantasia = ""
     holding = ""
     resultado = ""
     motivo_ll = ""
@@ -188,6 +197,7 @@ def consolidar_respuesta_apis(codigo, mp_data, ll_data, estado_clinica_actual):
         items = (mp_data.get("Items") or {}).get("Listado") or []
         ganadores_rs = []
         ganadores_otros = []
+        fantasias = []
         monto_rs_total = 0
         monto_otros_total = 0
 
@@ -200,6 +210,8 @@ def consolidar_respuesta_apis(codigo, mp_data, ll_data, estado_clinica_actual):
             monto_item = int(round(cant * monto_u)) if monto_u > 0 else parsear_monto(adj.get("MontoTotal"))
 
             if rut_p or nom_p:
+                if nom_p:
+                    fantasias.append(nom_p)
                 if es_redsalud(rut_p, nom_p):
                     rs_participo = True
                     monto_rs_total += monto_item
@@ -209,6 +221,9 @@ def consolidar_respuesta_apis(codigo, mp_data, ll_data, estado_clinica_actual):
                 else:
                     monto_otros_total += monto_item
                     ganadores_otros.append(f"{nom_p} ({rut_p})" if rut_p else nom_p)
+
+        if fantasias:
+            nombre_fantasia = " / ".join(dict.fromkeys(fantasias))
 
         if ganadores_rs:
             monto_adj = monto_rs_total
@@ -225,6 +240,9 @@ def consolidar_respuesta_apis(codigo, mp_data, ll_data, estado_clinica_actual):
         estado_ll = str(ll_data.get("estado_licitalab") or ll_data.get("estado") or ll_data.get("status") or "").strip()
         motivo_ll = str(ll_data.get("motivo") or ll_data.get("motivo_no_adjudicacion") or ll_data.get("causal") or "").strip()
         comentario_ll = str(ll_data.get("comentario") or ll_data.get("observacion") or ll_data.get("comentarios") or "").strip()
+
+        if not nombre_fantasia:
+            nombre_fantasia = str(ll_data.get("nombre_fantasia") or ll_data.get("fantasia") or "").strip()
 
         if not estado_ca:
             estado_ca = str(ll_data.get("estado_mercado_publico") or estado_ll).strip()
@@ -275,6 +293,7 @@ def consolidar_respuesta_apis(codigo, mp_data, ll_data, estado_clinica_actual):
         "Resultado": resultado,
         "Sociedad adjudicada": sociedad_adj,
         "Motivo Licitalab": motivo_ll,
+        "NOMBRE FANTASIA": nombre_fantasia,
         "HOLDING": holding,
         "Estado Licitalab": estado_ll,
         "Comentario licitalab": comentario_ll,
@@ -285,6 +304,11 @@ def consolidar_respuesta_apis(codigo, mp_data, ll_data, estado_clinica_actual):
 # ==========================================
 def actualizar_compras_agiles():
     print("=== INICIANDO ACTUALIZACIÓN DE COMPRAS ÁGILES (MP + LICITALAB) ===", flush=True)
+    print(f"Estado Credenciales -> MP_TICKET: {'OK' if MP_TICKET else 'VACÍO'} | LICITALAB_TOKEN: {'OK' if LICITALAB_TOKEN else 'VACÍO'}", flush=True)
+
+    if not MP_TICKET and not LICITALAB_TOKEN:
+        raise ValueError("Faltan los Secrets de Mercado Público y LicitaLAB en el workflow YAML.")
+
     client = obtener_cliente_gspread()
     ss = client.open_by_key(SPREADSHEET_ID_REGISTRO)
     pestanas = ss.worksheets()
@@ -320,6 +344,7 @@ def actualizar_compras_agiles():
         "Resultado",
         "Sociedad adjudicada",
         "Motivo Licitalab",
+        "NOMBRE FANTASIA",
         "HOLDING",
         "Estado Licitalab",
         "Comentario licitalab",
@@ -329,8 +354,6 @@ def actualizar_compras_agiles():
         k = norm_txt(col_name)
         if k in mapa_col:
             indices_destino[col_name] = mapa_col[k]
-        else:
-            print(f"  [AVISO] Encabezado no encontrado en la hoja: '{col_name}'", flush=True)
 
     celdas_actualizar = []
     procesadas = 0
@@ -344,12 +367,17 @@ def actualizar_compras_agiles():
 
         idx_res = indices_destino.get("Resultado")
         idx_est_ca = indices_destino.get("Estado Compra ágil")
+        idx_soc = indices_destino.get("Sociedad adjudicada")
         res_actual = norm_txt(fila[idx_res]) if (idx_res is not None and idx_res < len(fila)) else ""
         est_ca_actual = norm_txt(fila[idx_est_ca]) if (idx_est_ca is not None and idx_est_ca < len(fila)) else ""
+        soc_actual = str(fila[idx_soc]).strip() if (idx_soc is not None and idx_soc < len(fila)) else ""
 
-        if any(t in res_actual for t in ("ADJUDICADA REDSALUD", "ADJUDICADA TERCERO", "DESIERTA", "CANCELADA")) and (
-            "ADJUDICAD" in est_ca_actual or "DESIERT" in est_ca_actual or "REVOCAD" in est_ca_actual
-        ):
+        ya_cerrada_completa = (
+            ("ADJUDICAD" in res_actual and soc_actual != "")
+            or ("DESIERT" in est_ca_actual and res_actual != "")
+            or ("REVOCAD" in est_ca_actual and res_actual != "")
+        )
+        if ya_cerrada_completa:
             omitidas_cerradas += 1
             continue
 
@@ -372,7 +400,7 @@ def actualizar_compras_agiles():
                 celdas_actualizar.append(gspread.Cell(fila_excel, col_idx + 1, nuevo_val))
 
         procesadas += 1
-        time.sleep(0.4)
+        time.sleep(0.35)
 
     if celdas_actualizar:
         ws.update_cells(celdas_actualizar, value_input_option="USER_ENTERED")
