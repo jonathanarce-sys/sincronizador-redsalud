@@ -1,0 +1,25 @@
+name: Completar Fechas de Contrato (Licitaciones)
+
+on:
+  workflow_dispatch: # Solo ejecución manual, no interfiere con compras_agiles.yml
+
+jobs:
+  sync_fechas:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clonar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar dependencias
+        run: pip install requests gspread google-auth
+
+      - name: Ejecutar sincronización de fechas contractuales
+        env:
+          LICITALAB_TOKEN: ${{ secrets.LICITALAB_TOKEN }}
+          GCP_JSON_BASE64: ${{ secrets.GCP_JSON_BASE64 }}
+        run: python sync_fechas_contrato.py
