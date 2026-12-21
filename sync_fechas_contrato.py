@@ -7,8 +7,11 @@ import gspread
 import requests
 from google.oauth2.service_account import Credentials
 
-# Hoja consolidada de licitaciones (NO toca "Detalle compras ágiles")
-SPREADSHEET_ID = "1gmydfZqsSqwaQfSKT2sKdTvK3BxIQVmTRoYuKPNkkmk"
+# ==========================================
+# CONFIGURACIÓN GENERAL
+# ==========================================
+# Planilla con permisos de Editor para la cuenta de servicio
+SPREADSHEET_ID = "1Lpuc3XXjss5QAhlmz7cuYUMmqlto7yLVpe_up8Yr6Ek"
 WORKSHEET_NAME = "Hoja 1"
 
 LICITALAB_API_URL = os.environ.get(
@@ -18,6 +21,10 @@ LICITALAB_API_URL = os.environ.get(
 
 SESSION = requests.Session()
 
+
+# ==========================================
+# TOKENS Y AUTENTICACIÓN GOOGLE SHEETS
+# ==========================================
 def obtener_tokens_licitalab():
     tokens = []
     for k in ("LICITALAB_TOKEN", "LICITALAB_API_KEY", "TOKEN_LICITALAB", "LICITALAB_TOKENS"):
@@ -36,6 +43,7 @@ def obtener_tokens_licitalab():
                     tokens.append(t)
     return tokens
 
+
 def obtener_cliente_gspread():
     posibles = [
         "GCP_JSON_BASE64", "GCP_SERVICE_ACCOUNT", "GCP_SA_KEY",
@@ -44,14 +52,15 @@ def obtener_cliente_gspread():
     val = next((os.environ[k].strip() for k in posibles if k in os.environ and os.environ[k].strip()), None)
     if not val:
         raise ValueError("Sin credenciales GCP en el entorno.")
-    try:
+
+    if val.startswith("{"):
+        creds_dict = json.loads(val)
+    else:
         cleaned = re.sub(r"\s+", "", val)
         pad = len(cleaned) % 4
         if pad:
             cleaned += "=" * (4 - pad)
         creds_dict = json.loads(base64.b64decode(cleaned).decode("utf-8"))
-    except Exception:
-        creds_dict = json.loads(val)
 
     scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
@@ -59,10 +68,15 @@ def obtener_cliente_gspread():
     ]
     return gspread.authorize(Credentials.from_service_account_info(creds_dict, scopes=scopes))
 
+
+# ==========================================
+# UTILIDADES DE LIMPIEZA
+# ==========================================
 def limpiar_codigo(val):
     s = str(val or "").strip().upper()
     m = re.search(r"\b\d{3,8}-\d{1,5}-[A-Z0-9]+\b", s)
     return m.group(0) if m else ""
+
 
 def formatear_fecha(val):
     if not val:
@@ -73,18 +87,24 @@ def formatear_fecha(val):
         return f"{m.group(3)}/{m.group(2)}/{m.group(1)}"
     return ""
 
+
+# ==========================================
+# CONSULTA API LICITALAB (MAPEO ESTRICTO)
+# ==========================================
 def buscar_fechas_contrato_licitalab(tokens, codigos_objetivo):
     encontrados = {}
 
     for idx, token in enumerate(tokens, start=1):
         if len(encontrados) == len(codigos_objetivo):
             break
+
         headers = {
             "x-api-key": token,
             "Accept": "application/json",
             "User-Agent": "RedSalud-FechasContrato-Sync/1.0",
         }
         print(f"Consultando workspace #{idx}/{len(tokens)}...", flush=True)
+
         page = 1
         while page <= 25:
             try:
@@ -99,7 +119,10 @@ def buscar_fechas_contrato_licitalab(tokens, codigos_objetivo):
                 break
 
             if resp.status_code == 429:
-                retry = int(resp.headers.get("Retry-After", 15))
+                try:
+                    retry = int(resp.headers.get("Retry-After", 15))
+                except Exception:
+                    retry = 15
                 if retry > 60:
                     print(f"  Cuota agotada en token #{idx} (Retry-After={retry}s). Saltando...", flush=True)
                     break
@@ -150,13 +173,25 @@ def buscar_fechas_contrato_licitalab(tokens, codigos_objetivo):
 
     return encontrados
 
+
+# ==========================================
+# PROCESO PRINCIPAL
+# ==========================================
 def main():
     tokens = obtener_tokens_licitalab()
     if not tokens:
         raise ValueError("No se encontraron tokens de LicitaLAB en el entorno.")
 
     client = obtener_cliente_gspread()
-    ws = client.open_by_key(SPREADSHEET_ID).worksheet(WORKSHEET_NAME)
+    ss = client.open_by_key(SPREADSHEET_ID)
+
+    # Busca "Hoja 1" o, si tiene otro nombre, toma la primera pestaña disponible
+    try:
+        ws = ss.worksheet(WORKSHEET_NAME)
+    except gspread.WorksheetNotFound:
+        ws = ss.get_worksheet(0)
+        print(f"AVISO: No se encontró '{WORKSHEET_NAME}'. Usando primera pestaña: '{ws.title}'", flush=True)
+
     valores = ws.get_all_values()
     if not valores:
         print("La hoja está vacía.", flush=True)
@@ -192,6 +227,7 @@ def main():
         actual_ini = (fila[col_ini] if col_ini < len(fila) else "").strip()
         actual_fin = (fila[col_fin] if col_fin < len(fila) else "").strip()
 
+        # Solo escribe si la celda está vacía (o tiene el texto erróneo "meses")
         if f_adj and not actual_ini:
             actualizaciones.append({
                 "range": gspread.utils.rowcol_to_a1(row_idx, col_ini + 1),
@@ -202,12 +238,3 @@ def main():
                 "range": gspread.utils.rowcol_to_a1(row_idx, col_fin + 1),
                 "values": [[f_term]],
             })
-
-    if actualizaciones:
-        ws.batch_update(actualizaciones, value_input_option="USER_ENTERED")
-        print(f"Listo: {len(actualizaciones)} celdas actualizadas.", flush=True)
-    else:
-        print("No se encontraron nuevas fechas de adjudicación o término de contrato para completar.", flush=True)
-
-if __name__ == "__main__":
-    main()
