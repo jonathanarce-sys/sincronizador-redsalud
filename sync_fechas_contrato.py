@@ -100,11 +100,10 @@ def formatear_fecha(val):
 
 
 # ==========================================
-# CONSULTA API LICITALAB (MAPEO ESTRICTO + DIAGNÓSTICO)
+# CONSULTA API LICITALAB (MAPEO EXACTO CONFIRMADO)
 # ==========================================
 def buscar_fechas_contrato_licitalab(tokens, codigos_objetivo):
     encontrados = {}
-    debug_mostrado = False
 
     for idx, token in enumerate(tokens, start=1):
         if len(encontrados) == len(codigos_objetivo):
@@ -159,25 +158,9 @@ def buscar_fechas_contrato_licitalab(tokens, codigos_objetivo):
                 if cod not in codigos_objetivo:
                     continue
 
-                # DIAGNÓSTICO: imprime todos los campos reales de la primera coincidencia
-                if not debug_mostrado:
-                    debug_mostrado = True
-                    print("\n=== CAMPOS REALES DE LICITALAB ===", flush=True)
-                    for k, v in it.items():
-                        print(f"  {k}: {v}", flush=True)
-                    print("==================================\n", flush=True)
-
-                # MAPEO ESTRICTO: solo adjudicación y término de contrato
-                f_adj = formatear_fecha(
-                    it.get("AWARD_DATE")
-                    or it.get("fecha_adjudicacion")
-                    or it.get("ADJUDICATION_DATE")
-                )
-                f_term_contrato = formatear_fecha(
-                    it.get("CONTRACT_END_DATE")
-                    or it.get("fecha_termino_contrato")
-                    or it.get("CONTRACT_EXPIRATION_DATE")
-                )
+                # CAMPOS REALES CONFIRMADOS DE LICITALAB BI
+                f_adj = formatear_fecha(it.get("AWARDING_DATE"))
+                f_term_contrato = formatear_fecha(it.get("ESTIMATED_CONTRACT_END_DATE"))
 
                 if f_adj or f_term_contrato:
                     prev_adj, prev_term = encontrados.get(cod, ("", ""))
