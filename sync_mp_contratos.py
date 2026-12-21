@@ -31,7 +31,6 @@ def obtener_ticket_mp():
         v = os.environ.get(k, "").strip()
         if v:
             return v
-    # Respaldo: buscar cualquier variable que contenga TICKET o MERCADO
     for k, v in os.environ.items():
         if ("TICKET" in k.upper() or "MERCADO" in k.upper()) and v.strip():
             return v.strip()
@@ -169,7 +168,6 @@ def main():
 
     col_tipo = encabezados_low.index("tipo proceso") if "tipo proceso" in encabezados_low else None
 
-    # Asegurar columnas destino sin borrar nada existente
     def asegurar_col(nombre_col):
         low = nombre_col.lower()
         if low in encabezados_low:
@@ -199,7 +197,6 @@ def main():
         ws.batch_update(nuevos_headers, value_input_option="USER_ENTERED")
         print(f"Se crearon {len(nuevos_headers)} columnas nuevas en {ws.title}.", flush=True)
 
-    # Identificar filas de licitaciones donde falte Estado MP o N° Resolución
     filas_pendientes = []
     for row_idx, fila in enumerate(valores[1:], start=2):
         cod = limpiar_codigo(fila[col_id] if col_id < len(fila) else "")
@@ -223,7 +220,7 @@ def main():
             info = consultar_licitacion_mp(cod, ticket)
             cache[cod] = info
             consultadas += 1
-            time.sleep(0.6)  # Pausa amigable con la API pública
+            time.sleep(0.6)
         else:
             info = cache[cod]
 
