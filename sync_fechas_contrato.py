@@ -208,3 +208,102 @@ def main():
     try:
         ws = ss.worksheet(WORKSHEET_NAME)
     except gspread.WorksheetNotFound:
+        ws = ss.get_worksheet(0)
+        print(f"AVISO: No se encontró '{WORKSHEET_NAME}'. Usando primera pestaña: '{ws.title}'", flush=True)
+
+    valores = ws.get_all_values()
+    if not valores:
+        print("La hoja está vacía.", flush=True)
+        return
+
+    encabezados = [h.strip() for h in valores[0]]
+    encabezados_low = [h.lower() for h in encabezados]
+
+    # Buscar columna de código (Base Maestra o planilla de control)
+    col_id = None
+    for nombre in ("código proceso", "codigo proceso", "id licitación", "id licitacion"):
+        if nombre in encabezados_low:
+            col_id = encabezados_low.index(nombre)
+            break
+    if col_id is None:
+        raise ValueError(f"No se encontró columna de código. Encabezados: {encabezados}")
+
+    # Buscar columna opcional de Tipo Proceso para filtrar solo Licitaciones
+    col_tipo = encabezados_low.index("tipo proceso") if "tipo proceso" in encabezados_low else None
+
+    # Buscar o crear columnas destino: Fecha de Adjudicación y Fecha de Término de Contrato
+    col_adj = None
+    for nombre in ("fecha de adjudicación", "fecha de adjudicacion", "fecha adjudicación", "fecha adjudicacion"):
+        if nombre in encabezados_low:
+            col_adj = encabezados_low.index(nombre)
+            break
+
+    col_term = None
+    for nombre in ("fecha de término de contrato", "fecha de termino de contrato", "fecha término contrato", "fecha termino contrato"):
+        if nombre in encabezados_low:
+            col_term = encabezados_low.index(nombre)
+            break
+
+    nuevos_headers = []
+    if col_adj is None:
+        col_adj = len(encabezados)
+        encabezados.append("Fecha de Adjudicación")
+        nuevos_headers.append({"range": gspread.utils.rowcol_to_a1(1, col_adj + 1), "values": [["Fecha de Adjudicación"]]})
+    if col_term is None:
+        col_term = len(encabezados)
+        encabezados.append("Fecha de Término de Contrato")
+        nuevos_headers.append({"range": gspread.utils.rowcol_to_a1(1, col_term + 1), "values": [["Fecha de Término de Contrato"]]})
+
+    if nuevos_headers:
+        ws.batch_update(nuevos_headers, value_input_option="USER_ENTERED")
+        print("Se crearon los encabezados 'Fecha de Adjudicación' y 'Fecha de Término de Contrato'.", flush=True)
+
+    # Identificar SOLO licitaciones con al menos una de las dos fechas vacías
+    codigos_faltantes = set()
+    for fila in valores[1:]:
+        cod = limpiar_codigo(fila[col_id] if col_id < len(fila) else "")
+        tipo = fila[col_tipo] if (col_tipo is not None and col_tipo < len(fila)) else ""
+        if not cod or not es_licitacion(cod, tipo):
+            continue
+
+        f_adj_actual = (fila[col_adj] if col_adj < len(fila) else "").strip()
+        f_term_actual = (fila[col_term] if col_term < len(fila) else "").strip()
+        if not f_adj_actual or not f_term_actual:
+            codigos_faltantes.add(cod)
+
+    print(f"Licitaciones con fecha de adjudicación o término de contrato faltante: {len(codigos_faltantes)}", flush=True)
+    if not codigos_faltantes:
+        return
+
+    resultados = buscar_fechas_contrato_licitalab(tokens, codigos_faltantes)
+    print(f"Licitaciones con fechas contractuales encontradas en LicitaLAB: {len(resultados)}", flush=True)
+
+    actualizaciones = []
+    for row_idx, fila in enumerate(valores[1:], start=2):
+        cod = limpiar_codigo(fila[col_id] if col_id < len(fila) else "")
+        if cod not in resultados:
+            continue
+
+        f_adj, f_term = resultados[cod]
+        actual_adj = (fila[col_adj] if col_adj < len(fila) else "").strip()
+        actual_term = (fila[col_term] if col_term < len(fila) else "").strip()
+
+        if f_adj and not actual_adj:
+            actualizaciones.append({
+                "range": gspread.utils.rowcol_to_a1(row_idx, col_adj + 1),
+                "values": [[f_adj]],
+            })
+        if f_term and not actual_term:
+            actualizaciones.append({
+                "range": gspread.utils.rowcol_to_a1(row_idx, col_term + 1),
+                "values": [[f_term]],
+            })
+
+    for i in range(0, len(actualizaciones), 500):
+        ws.batch_update(actualizaciones[i:i + 500], value_input_option="USER_ENTERED")
+
+    print(f"Listo: {len(actualizaciones)} celdas actualizadas (solo licitaciones).", flush=True)
+
+
+if __name__ == "__main__":
+    main()
