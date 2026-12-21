@@ -21,5 +21,7 @@ jobs:
       - name: Ejecutar consulta a Mercado Público
         env:
           GCP_JSON_BASE64: ${{ secrets.GCP_JSON_BASE64 }}
-          MERCADO_PUBLICO_TICKET: ${{ secrets.NOMBRE_EXACTO_DE_TU_SECRET }}
+          MERCADO_PUBLICO_TICKET: ${{ secrets.MERCADO_PUBLICO_TICKET }}
+          MP_TICKET: ${{ secrets.MP_TICKET }}
+          TICKET_MP: ${{ secrets.TICKET_MP }}
         run: python sync_mp_contratos.py
