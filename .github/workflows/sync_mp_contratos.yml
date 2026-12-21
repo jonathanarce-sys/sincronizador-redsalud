@@ -1,0 +1,25 @@
+name: Sincronizar Datos de Contratos (Mercado Público)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  sync_mp:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clonar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar dependencias
+        run: pip install gspread google-auth requests
+
+      - name: Ejecutar consulta a Mercado Público
+        env:
+          GCP_JSON_BASE64: ${{ secrets.GCP_JSON_BASE64 }}
+          MERCADO_PUBLICO_TICKET: ${{ secrets.MERCADO_PUBLICO_TICKET }}
+        run: python sync_mp_contratos.py
