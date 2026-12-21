@@ -34,7 +34,10 @@ def obtener_ticket_mp():
     for k, v in os.environ.items():
         if ("TICKET" in k.upper() or "MERCADO" in k.upper()) and v.strip():
             return v.strip()
-    raise ValueError("No se encontró el Ticket de la API de Mercado Público en las variables de entorno.")
+    raise ValueError(
+        "No se encontró el Ticket de la API de Mercado Público en las variables de entorno. "
+        "Asegúrate de tener creado el secret MERCADO_PUBLICO_TICKET en Settings -> Secrets and variables -> Actions."
+    )
 
 
 def obtener_cliente_gspread():
