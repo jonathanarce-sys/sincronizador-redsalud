@@ -1,0 +1,27 @@
+name: Test Endpoints OC LicitaLAB
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test_oc:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clonar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar requests
+        run: pip install requests
+
+      - name: Ejecutar diagnóstico LicitaLAB
+        env:
+          LICITALAB_TOKEN: ${{ secrets.LICITALAB_TOKEN }}
+          LICITALAB_API_KEY: ${{ secrets.LICITALAB_API_KEY }}
+          TOKEN_LICITALAB: ${{ secrets.TOKEN_LICITALAB }}
+          API_KEY_LICITALAB: ${{ secrets.API_KEY_LICITALAB }}
+        run: python test_licitalab_oc.py
