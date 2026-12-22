@@ -12,16 +12,14 @@ from google.oauth2.service_account import Credentials
 # 1. CONFIGURACIÓN Y CONSTANTES
 # ==========================================
 SPREADSHEET_ID_MAESTRA = "1Lpuc3XXjss5QAhlmz7cuYUMmqlto7yLVpe_up8Yr6Ek".strip()
-SPREADSHEET_ID_CONTRATOS = "1kiOFcktRWHexAOzCwLqPMzu1py0mGlANmvNogFCDbRE".strip()
-NOMBRE_HOJA_CONTRATOS = "consolidado"
-HOJA_ORIGEN = "Sheet1"
 HOJA_REPORTE = "Reporte_Consumo_OC"
 HOJA_INSUMO_OC = "RAW_OC_MP"
 
 MP_OC_API_URL = "https://api.mercadopublico.cl/servicios/v1/publico/ordenesdecompra.json"
 
-# Cantidad de días hacia atrás para consultar nuevas OCs en Mercado Público
-DIAS_ATRAS = 7
+# Para la primera prueba usa 1 o 2 días; luego puedes subirlo
+DIAS_ATRAS = 2
+LOTE_GUARDADO = 20
 
 TICKET_MERCADOPUBLICO = (
     os.environ.get("MERCADOPUBLICO_TICKET") or
@@ -73,13 +71,19 @@ def limpiar_codigo(val):
     return m.group(0) if m else ""
 
 
+def obtener_prefijo_organismo(codigo):
+    # Ej: "1057402-55-LE26" -> "1057402"
+    if not codigo or "-" not in codigo:
+        return ""
+    return codigo.split("-")[0].strip()
+
+
 def a_numero(val):
     if val is None or val == "":
         return 0.0
     if isinstance(val, (int, float)):
         return float(val)
     s = str(val).strip().replace("$", "").replace(" ", "")
-    # Manejo de formato chileno (1.234.567 o 1.234,56)
     if "," in s and "." in s:
         s = s.replace(".", "").replace(",", ".")
     elif "." in s and len(s.split(".")[-1]) == 3:
@@ -115,8 +119,7 @@ def consultar_detalle_oc(codigo_oc, ticket):
         data = resp.json()
         listado = data.get("Listado") or []
         return listado[0] if listado else None
-    except Exception as e:
-        print(f"  [OC {codigo_oc}] Error: {e}", flush=True)
+    except Exception:
         return None
 
 
@@ -127,31 +130,39 @@ def main():
     client = obtener_cliente_gspread()
     ss_maestra = client.open_by_key(SPREADSHEET_ID_MAESTRA)
 
-    # 1. Leer códigos de licitación desde Sheet1
-    ws_origen = ss_maestra.worksheet(HOJA_ORIGEN)
-    vals_origen = ws_origen.get_all_values()
-    if not vals_origen:
-        print(f"{HOJA_ORIGEN} está vacía.", flush=True)
+    # 1. Leer licitaciones adjudicadas directamente desde Reporte_Consumo_OC
+    ws_rep = ss_maestra.worksheet(HOJA_REPORTE)
+    vals_rep = ws_rep.get_all_values()
+    if not vals_rep:
+        print(f"{HOJA_REPORTE} está vacía.", flush=True)
         return
 
-    headers_orig = [h.strip().lower() for h in vals_origen[0]]
+    headers_rep = [h.strip().lower() for h in vals_rep[0]]
     col_id = None
-    for nombre in ("código proceso", "codigo proceso", "id licitación", "id licitacion"):
-        if nombre in headers_orig:
-            col_id = headers_orig.index(nombre)
+    for nombre in ("código proceso", "codigo proceso", "codigo_licitacion", "id licitación", "id licitacion"):
+        if nombre in headers_rep:
+            col_id = headers_rep.index(nombre)
             break
     if col_id is None:
-        raise ValueError(f"No se encontró columna de código en {HOJA_ORIGEN}. Encabezados: {vals_origen[0]}")
+        raise ValueError(f"No se encontró columna de código en {HOJA_REPORTE}. Encabezados: {vals_rep[0]}")
 
     codigos_interes = set()
-    for fila in vals_origen[1:]:
+    prefijos_organismos = set()
+    for fila in vals_rep[1:]:
         cod = limpiar_codigo(fila[col_id] if col_id < len(fila) else "")
         if cod:
             codigos_interes.add(cod)
+            pref = obtener_prefijo_organismo(cod)
+            if pref:
+                prefijos_organismos.add(pref)
 
-    print(f"Licitaciones cargadas desde {HOJA_ORIGEN}: {len(codigos_interes)}", flush=True)
+    print(
+        f"Licitaciones adjudicadas en {HOJA_REPORTE}: {len(codigos_interes)} "
+        f"| Organismos únicos a filtrar: {len(prefijos_organismos)}",
+        flush=True
+    )
 
-    # 2. Leer hoja RAW_OC_MP (y asegurar encabezados)
+    # 2. Leer RAW_OC_MP (y asegurar encabezados)
     try:
         ws_raw = ss_maestra.worksheet(HOJA_INSUMO_OC)
     except gspread.WorksheetNotFound:
@@ -176,117 +187,82 @@ def main():
 
     print(f"OCs ya existentes en {HOJA_INSUMO_OC}: {len(ocs_existentes)}", flush=True)
 
-    # 3. Consultar nuevas OCs en Mercado Público (si hay ticket configurado)
-    nuevas_filas = []
-    if TICKET_MERCADOPUBLICO:
-        hoy = datetime.now()
-        for i in range(DIAS_ATRAS):
-            fecha_str = (hoy - timedelta(days=i)).strftime("%d%m%Y")
-            print(f"Consultando OCs del día {fecha_str}...", flush=True)
-            listado_dia = consultar_ocs_por_fecha(fecha_str, TICKET_MERCADOPUBLICO)
-            print(f"  -> {len(listado_dia)} OCs encontradas.", flush=True)
+    # 3. Consultar nuevas OCs en Mercado Público FILTRANDO por organismo
+    if not TICKET_MERCADOPUBLICO:
+        print("AVISO: Sin Ticket de Mercado Público. No se consultarán nuevas OCs.", flush=True)
+        return
 
-            for oc_resumen in listado_dia:
-                codigo_oc = str(oc_resumen.get("Codigo") or "").strip().upper()
-                if not codigo_oc or codigo_oc in ocs_existentes:
-                    continue
+    hoy = datetime.now()
+    buffer_filas = []
+    total_agregadas = 0
 
-                detalle = consultar_detalle_oc(codigo_oc, TICKET_MERCADOPUBLICO)
-                time.sleep(0.3)
-                if not detalle:
-                    continue
+    for i in range(DIAS_ATRAS):
+        fecha_str = (hoy - timedelta(days=i)).strftime("%d%m%Y")
+        print(f"\nConsultando OCs del día {fecha_str}...", flush=True)
+        listado_dia = consultar_ocs_por_fecha(fecha_str, TICKET_MERCADOPUBLICO)
+        print(f"  -> {len(listado_dia)} OCs totales en el día.", flush=True)
 
-                cod_lic = limpiar_codigo(detalle.get("CodigoLicitacion") or "")
-                if not cod_lic or cod_lic not in codigos_interes:
-                    continue
+        # Filtro rápido en memoria por prefijo de organismo
+        candidatas = []
+        for oc_resumen in listado_dia:
+            codigo_oc = str(oc_resumen.get("Codigo") or "").strip().upper()
+            if not codigo_oc or codigo_oc in ocs_existentes:
+                continue
+            pref_oc = obtener_prefijo_organismo(codigo_oc)
+            if pref_oc in prefijos_organismos:
+                candidatas.append(codigo_oc)
 
-                prov = detalle.get("Proveedor") or {}
-                rut_prov = str(prov.get("RutSucursal") or "").strip()
-                nom_prov = str(prov.get("Nombre") or "").strip()
-                estado_oc = str(detalle.get("Estado") or "").strip()
+        print(f"  -> {len(candidatas)} OCs coinciden con tus organismos. Consultando detalle...", flush=True)
 
-                total_neto = detalle.get("TotalNeto")
-                if total_neto is None:
-                    total_neto = detalle.get("Total") or 0
-                monto_neto_clp = round(a_numero(total_neto))
+        for idx, codigo_oc in enumerate(candidatas, start=1):
+            if idx % 50 == 0:
+                print(f"     Progreso día {fecha_str}: {idx}/{len(candidatas)} revisadas...", flush=True)
 
-                fechas = detalle.get("Fechas") or {}
-                fecha_envio = str(fechas.get("FechaEnvio") or "").strip()[:10]
+            detalle = consultar_detalle_oc(codigo_oc, TICKET_MERCADOPUBLICO)
+            time.sleep(0.25)
+            if not detalle:
+                continue
 
-                nuevas_filas.append([
-                    codigo_oc,
-                    cod_lic,
-                    rut_prov,
-                    nom_prov,
-                    estado_oc,
-                    monto_neto_clp,
-                    fecha_envio,
-                ])
-                ocs_existentes.add(codigo_oc)
+            cod_lic = limpiar_codigo(detalle.get("CodigoLicitacion") or "")
+            if not cod_lic or cod_lic not in codigos_interes:
+                continue
 
-        if nuevas_filas:
-            ws_raw.append_rows(nuevas_filas, value_input_option="USER_ENTERED")
-            print(f"Se agregaron {len(nuevas_filas)} nuevas OCs en {HOJA_INSUMO_OC}.", flush=True)
-        else:
-            print("No se encontraron nuevas OCs para agregar en este barrido.", flush=True)
-    else:
-        print("AVISO: Sin Ticket de Mercado Público. Se recalculará el reporte solo con lo ya cargado en RAW_OC_MP.", flush=True)
+            prov = detalle.get("Proveedor") or {}
+            rut_prov = str(prov.get("RutSucursal") or "").strip()
+            nom_prov = str(prov.get("Nombre") or "").strip()
+            estado_oc = str(detalle.get("Estado") or "").strip()
 
-    # 4. Recalcular consolidado en Reporte_Consumo_OC a partir de RAW_OC_MP
-    vals_raw_act = ws_raw.get_all_values()
-    consumo_por_lic = {}
-    for fila in vals_raw_act[1:]:
-        if len(fila) < 6:
-            continue
-        cod_oc = fila[0].strip()
-        cod_lic = limpiar_codigo(fila[1])
-        monto_neto = a_numero(fila[5])
-        fecha_envio = fila[6].strip() if len(fila) > 6 else ""
-        if not cod_lic:
-            continue
+            total_neto = detalle.get("TotalNeto")
+            if total_neto is None:
+                total_neto = detalle.get("Total") or 0
+            monto_neto_clp = round(a_numero(total_neto))
 
-        if cod_lic not in consumo_por_lic:
-            consumo_por_lic[cod_lic] = {
-                "cant_oc": 0,
-                "monto_neto_total": 0.0,
-                "ultima_fecha": "",
-                "ocs": [],
-            }
-        consumo_por_lic[cod_lic]["cant_oc"] += 1
-        consumo_por_lic[cod_lic]["monto_neto_total"] += monto_neto
-        if fecha_envio and fecha_envio > consumo_por_lic[cod_lic]["ultima_fecha"]:
-            consumo_por_lic[cod_lic]["ultima_fecha"] = fecha_envio
-        if cod_oc and cod_oc not in consumo_por_lic[cod_lic]["ocs"]:
-            consumo_por_lic[cod_lic]["ocs"].append(cod_oc)
+            fechas = detalle.get("Fechas") or {}
+            fecha_envio = str(fechas.get("FechaEnvio") or "").strip()[:10]
 
-    # Escribir resumen en Reporte_Consumo_OC
-    try:
-        ws_rep = ss_maestra.worksheet(HOJA_REPORTE)
-    except gspread.WorksheetNotFound:
-        ws_rep = ss_maestra.add_worksheet(title=HOJA_REPORTE, rows=1000, cols=10)
+            buffer_filas.append([
+                codigo_oc,
+                cod_lic,
+                rut_prov,
+                nom_prov,
+                estado_oc,
+                monto_neto_clp,
+                fecha_envio,
+            ])
+            ocs_existentes.add(codigo_oc)
 
-    filas_reporte = [[
-        "Codigo_Licitacion", "Cantidad_OC", "Monto_Neto_Total_CLP",
-        "Monto_IVA_CLP", "Monto_Bruto_CLP", "Ultima_Fecha_Envio", "Lista_OCs"
-    ]]
+            # Guardar en RAW_OC_MP cada LOTE_GUARDADO coincidencias
+            if len(buffer_filas) >= LOTE_GUARDADO:
+                ws_raw.append_rows(buffer_filas, value_input_option="USER_ENTERED")
+                total_agregadas += len(buffer_filas)
+                print(f"     [Guardado] +{len(buffer_filas)} OCs en {HOJA_INSUMO_OC} (Total: {total_agregadas})", flush=True)
+                buffer_filas = []
 
-    for cod_lic, d in sorted(consumo_por_lic.items()):
-        neto = round(d["monto_neto_total"])
-        iva = round(neto * 0.19)
-        bruto = neto + iva
-        filas_reporte.append([
-            cod_lic,
-            d["cant_oc"],
-            neto,
-            iva,
-            bruto,
-            d["ultima_fecha"],
-            ", ".join(d["ocs"][:20]),
-        ])
+    if buffer_filas:
+        ws_raw.append_rows(buffer_filas, value_input_option="USER_ENTERED")
+        total_agregadas += len(buffer_filas)
 
-    ws_rep.clear()
-    ws_rep.update(values=filas_reporte, range_name="A1", value_input_option="USER_ENTERED")
-    print(f"Listo: {HOJA_REPORTE} actualizado con {len(consumo_por_lic)} licitaciones.", flush=True)
+    print(f"\nListo: Se agregaron {total_agregadas} nuevas OCs en {HOJA_INSUMO_OC}.", flush=True)
 
 
 if __name__ == "__main__":
